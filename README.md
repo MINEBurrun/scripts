@@ -31,8 +31,7 @@ scripts/
 ├── ai-ui-translator-windui.luau
 ├── ai-ui-translator.luau
 ├── 成品/
-│   ├── 各成品游戏脚本
-│   ├── src/                成品源码副本
+│   ├── src/                所有成品游戏脚本源码
 │   └── loadscripts/        成品脚本副本 + 游戏名.txt（仅 loadstring）
 ├── 成品ui/                  成品 UI 文件
 ├── 工具/                    其他工具脚本
