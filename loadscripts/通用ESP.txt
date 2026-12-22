@@ -1,0 +1,1 @@
+loadstring(game:HttpGet("https://raw.githubusercontent.com/MINEBurrun/scripts/main/loadscripts/esp-nexus-style.luau"))()
