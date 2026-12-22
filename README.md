@@ -26,13 +26,23 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/MINEBurrun/scripts/ma
 
 ## 目录
 
-- 根目录：各脚本，`ai-ui-translator-windui.luau`、`ai-ui-translator.luau`、`blind-danger.luau`、`dump-loadstring.luau`、`luarmor_bypass.luau`、`luarmor_bypass_v2.luau`、`probe-fire-remote.luau`
-- `成品/`：已验证的完整脚本
-- `成品/src/`：成品脚本的源码副本
-- `成品/loadscripts/`：成品游戏脚本副本，以及按游戏名命名的 `.txt`（每个文件只包含 loadstring）
-- `成品ui/`：成品 UI 文件
-- `varo-pvp/`：varo-pvp 相关脚本
-- `user-scripts/`：小型用户脚本
+```text
+scripts/
+├── ai-ui-translator-windui.luau
+├── ai-ui-translator.luau
+├── 成品/
+│   ├── 各成品游戏脚本
+│   ├── src/                成品源码副本
+│   └── loadscripts/        成品脚本副本 + 游戏名.txt（仅 loadstring）
+├── 成品ui/                  成品 UI 文件
+├── 工具/                    其他工具脚本
+│   ├── blind-danger.luau
+│   ├── dump-loadstring.luau
+│   ├── luarmor_bypass.luau
+│   ├── luarmor_bypass_v2.luau
+│   └── probe-fire-remote.luau
+└── user-scripts/            小型用户脚本
+```
 
 ## AI 界面翻译
 
