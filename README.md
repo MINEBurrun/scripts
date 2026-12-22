@@ -19,7 +19,7 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/MINEBurrun/scripts/ma
 成品游戏脚本也可以按游戏名文件直接复制。例如体素战争：
 
 ```lua
-loadstring(game:HttpGet("https://raw.githubusercontent.com/MINEBurrun/scripts/main/loadscripts/voxel-war-silent-aim.luau"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/MINEBurrun/scripts/main/%E6%88%90%E5%93%81/loadscripts/voxel-war-silent-aim.luau"))()
 ```
 
 需要执行器支持 `loadstring`、`game:HttpGet` 以及 `request` / `http_request` 之一。WindUI 版找不到本地 `WindUI_dist.lua` 时会自动从上游 WindUI 加载。
@@ -29,8 +29,8 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/MINEBurrun/scripts/ma
 - 根目录：各脚本，`ai-ui-translator-windui.luau`、`ai-ui-translator.luau`、`blind-danger.luau`、`dump-loadstring.luau`、`luarmor_bypass.luau`、`luarmor_bypass_v2.luau`、`probe-fire-remote.luau`
 - `成品/`：已验证的完整脚本
 - `成品/src/`：成品脚本的源码副本
+- `成品/loadscripts/`：成品游戏脚本副本，以及按游戏名命名的 `.txt`（每个文件只包含 loadstring）
 - `成品ui/`：成品 UI 文件
-- `loadscripts/`：成品游戏脚本副本，以及按游戏名命名的 `.txt`（每个文件只包含 loadstring）
 - `varo-pvp/`：varo-pvp 相关脚本
 - `user-scripts/`：小型用户脚本
 
