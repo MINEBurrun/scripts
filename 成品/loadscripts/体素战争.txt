@@ -1,1 +1,1 @@
-loadstring(game:HttpGet("https://raw.githubusercontent.com/MINEBurrun/scripts/main/%E6%88%90%E5%93%81/loadscripts/voxel-war-silent-aim.luau"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/MINEBurrun/scripts/main/%E6%88%90%E5%93%81/src/voxel-war-silent-aim.luau"))()

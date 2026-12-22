@@ -1,1 +1,1 @@
-loadstring(game:HttpGet("https://raw.githubusercontent.com/MINEBurrun/scripts/main/%E6%88%90%E5%93%81/loadscripts/varo-pvp-bot.luau"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/MINEBurrun/scripts/main/%E6%88%90%E5%93%81/src/varo-pvp-bot.luau"))()

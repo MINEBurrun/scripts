@@ -19,7 +19,7 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/MINEBurrun/scripts/ma
 成品游戏脚本也可以按游戏名文件直接复制。例如体素战争：
 
 ```lua
-loadstring(game:HttpGet("https://raw.githubusercontent.com/MINEBurrun/scripts/main/%E6%88%90%E5%93%81/loadscripts/voxel-war-silent-aim.luau"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/MINEBurrun/scripts/main/%E6%88%90%E5%93%81/src/voxel-war-silent-aim.luau"))()
 ```
 
 需要执行器支持 `loadstring`、`game:HttpGet` 以及 `request` / `http_request` 之一。WindUI 版找不到本地 `WindUI_dist.lua` 时会自动从上游 WindUI 加载。
@@ -32,7 +32,7 @@ scripts/
 ├── ai-ui-translator.luau
 ├── 成品/
 │   ├── src/                所有成品游戏脚本源码
-│   └── loadscripts/        成品脚本副本 + 游戏名.txt（仅 loadstring）
+│   └── loadscripts/        游戏名.txt（仅 loadstring）
 ├── 成品ui/                  成品 UI 文件
 ├── 工具/                    其他工具脚本
 │   ├── blind-danger.luau
