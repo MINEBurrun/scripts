@@ -1,12 +1,12 @@
 -- ai-ui-translator-windui.luau
--- v2.0 · 通用 Roblox 客户端 · 界面翻译（WindUI 版）
+-- v2.1 · 通用 Roblox 客户端 · 界面翻译（WindUI 版）
 --
 -- 界面用 WindUI；引擎基于独立版 / VapeV4 UI 版，额外包含缓存池、可调并发、动效与统计：
 --   * 扫描 PlayerGui +（默认）gethui() 里其他脚本的面板
 --   * 译文按「PlaceId + 服务器 JobId」分开缓存，zstd 压缩
 --   * 通用缓存池（ai_ui_translator_cache/pool.json）：跨服务器/跨游戏复用译文
 --   * 可见文本挂属性变化监听，缓存命中即时写回
---   * 翻译加载动效：扫光 / 液态玻璃 两种样式可切换
+--   * 翻译加载动效：扫光 / 青音液态玻璃（Qyin）两种样式可切换
 --   * 翻译完成白闪；API Key 可留空（适配本地/云端 Hy-MT3 等无鉴权接口）
 --   * 运行统计：缓存命中率、正在翻译文本预览
 --   * AI 并发数可调（默认 3，范围 1–8）、隐藏界面跳过、写回分批
@@ -19,7 +19,7 @@
 -- 控制对象：getgenv().__AIUITranslatorWindUI
 --   :getEngine().stats / :save() / :stop(true) / :destroy()
 
-local VERSION = "2.0"
+local VERSION = "2.1"
 
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
@@ -1768,34 +1768,65 @@ local function createEngine(cfg, ui)
 		local gradient = Instance.new("UIGradient")
 		local tweens = {}
 		if mode == "glass" then
-			frame.Size = UDim2.new(1, 12, 1, 8)
-			frame.Position = UDim2.new(0, -6, 0, -4)
-			frame.BackgroundColor3 = Color3.fromRGB(214, 232, 255)
-			frame.BackgroundTransparency = 0.78
+			local labelHeight = 22
+			pcall(function()
+				labelHeight = tonumber(inst.AbsoluteSize.Y) or labelHeight
+			end)
+			local radius = math.clamp(math.floor(labelHeight * 0.3), 6, 14)
+			frame.Size = UDim2.new(1, 10, 1, 6)
+			frame.Position = UDim2.new(0, -5, 0, -3)
+			frame.BackgroundColor3 = Color3.fromRGB(226, 241, 255)
+			frame.BackgroundTransparency = 0.84
 			frame.ClipsDescendants = true
 			local corner = Instance.new("UICorner")
-			corner.CornerRadius = UDim.new(0, 12)
+			corner.CornerRadius = UDim.new(0, radius)
 			pcall(function()
 				corner.Parent = frame
 			end)
 			local stroke = Instance.new("UIStroke")
 			stroke.Color = Color3.fromRGB(255, 255, 255)
-			stroke.Transparency = 0.35
-			stroke.Thickness = 1.4
+			stroke.Transparency = 0.28
+			stroke.Thickness = 1.5
 			pcall(function()
+				stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
 				stroke.Parent = frame
 			end)
+			local rim = Instance.new("Frame")
+			rim.Name = "Rim"
+			rim.Size = UDim2.new(1, -2, 1, -2)
+			rim.Position = UDim2.new(0, 1, 0, 1)
+			rim.BackgroundTransparency = 1
+			rim.BorderSizePixel = 0
+			rim.Active = false
+			rim.ZIndex = frame.ZIndex + 1
+			local rimCorner = Instance.new("UICorner")
+			rimCorner.CornerRadius = UDim.new(0, math.max(2, radius - 1))
+			pcall(function()
+				rimCorner.Parent = rim
+			end)
+			local rimStroke = Instance.new("UIStroke")
+			rimStroke.Color = Color3.fromRGB(255, 255, 255)
+			rimStroke.Transparency = 0.62
+			rimStroke.Thickness = 0.8
+			pcall(function()
+				rimStroke.Parent = rim
+			end)
+			pcall(function()
+				rim.Parent = frame
+			end)
 			gradient.Color = ColorSequence.new({
-				ColorSequenceKeypoint.new(0, Color3.fromRGB(235, 245, 255)),
-				ColorSequenceKeypoint.new(0.5, Color3.fromRGB(170, 215, 255)),
-				ColorSequenceKeypoint.new(1, Color3.fromRGB(235, 245, 255)),
+				ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 255, 255)),
+				ColorSequenceKeypoint.new(0.5, Color3.fromRGB(196, 228, 255)),
+				ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 255, 255)),
 			})
 			gradient.Transparency = NumberSequence.new({
-				NumberSequenceKeypoint.new(0, 0.88),
-				NumberSequenceKeypoint.new(0.5, 0.7),
-				NumberSequenceKeypoint.new(1, 0.88),
+				NumberSequenceKeypoint.new(0, 0.76),
+				NumberSequenceKeypoint.new(0.35, 0.92),
+				NumberSequenceKeypoint.new(0.5, 0.86),
+				NumberSequenceKeypoint.new(0.65, 0.92),
+				NumberSequenceKeypoint.new(1, 0.76),
 			})
-			gradient.Rotation = 20
+			gradient.Rotation = 24
 			gradient.Offset = Vector2.new(-1, 0)
 			local okGradient = pcall(function()
 				gradient.Parent = frame
@@ -1804,12 +1835,37 @@ local function createEngine(cfg, ui)
 				frame:Destroy()
 				return
 			end
-			local function blob(size, position, target, duration, tint)
+			local sheen = Instance.new("Frame")
+			sheen.Name = "Sheen"
+			sheen.Size = UDim2.new(0.32, 0, 1.8, 0)
+			sheen.Position = UDim2.new(-0.5, 0, -0.4, 0)
+			sheen.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+			sheen.BackgroundTransparency = 0.7
+			sheen.BorderSizePixel = 0
+			sheen.Rotation = -20
+			sheen.Active = false
+			sheen.ZIndex = frame.ZIndex + 2
+			local sheenGradient = Instance.new("UIGradient")
+			sheenGradient.Transparency = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, 1),
+				NumberSequenceKeypoint.new(0.5, 0.45),
+				NumberSequenceKeypoint.new(1, 1),
+			})
+			pcall(function()
+				sheenGradient.Parent = sheen
+				sheen.Parent = frame
+			end)
+			local sheenTween = TweenService:Create(sheen, TweenInfo.new(2.1, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), {
+				Position = UDim2.new(1.2, 0, -0.4, 0),
+			})
+			sheenTween:Play()
+			tweens[#tweens + 1] = sheenTween
+			local function blob(size, position, target, duration, tint, transparency)
 				local b = Instance.new("Frame")
 				b.Size = UDim2.new(0, size, 0, size)
 				b.Position = position
 				b.BackgroundColor3 = tint or Color3.fromRGB(255, 255, 255)
-				b.BackgroundTransparency = 0.5
+				b.BackgroundTransparency = transparency or 0.78
 				b.BorderSizePixel = 0
 				b.Active = false
 				b.ZIndex = frame.ZIndex + 1
@@ -1827,9 +1883,8 @@ local function createEngine(cfg, ui)
 				tw:Play()
 				tweens[#tweens + 1] = tw
 			end
-			blob(14, UDim2.new(0.1, 0, 0.15, 0), UDim2.new(0.78, 0, 0.62, 0), 1.7)
-			blob(9, UDim2.new(0.78, 0, 0.62, 0), UDim2.new(0.18, 0, 0.28, 0), 2.1)
-			blob(7, UDim2.new(0.45, 0, 0.6, 0), UDim2.new(0.35, 0, 0.12, 0), 1.4, Color3.fromRGB(190, 225, 255))
+			blob(12, UDim2.new(0.08, 0, 0.15, 0), UDim2.new(0.78, 0, 0.62, 0), 2.4)
+			blob(7, UDim2.new(0.78, 0, 0.62, 0), UDim2.new(0.18, 0, 0.25, 0), 2.9, Color3.fromRGB(196, 228, 255), 0.8)
 		else
 			frame.Size = UDim2.new(1, 0, 1, 0)
 			frame.Position = UDim2.new(0, 0, 0, 0)
