@@ -2991,7 +2991,6 @@ local cfg = {
 	translationFlash = true,
 	adaptive = true,
 	glossaryText = "",
-	autoStart = true,
 }
 
 local savedConfig = loadSavedConfig()
@@ -3050,9 +3049,6 @@ if savedConfig then
 	if type(savedConfig.translationFlash) == "boolean" then
 		cfg.translationFlash = savedConfig.translationFlash
 	end
-	if type(savedConfig.autoStart) == "boolean" then
-		cfg.autoStart = savedConfig.autoStart
-	end
 	if type(savedConfig.provider) == "string" and (savedConfig.provider == "openai" or savedConfig.provider == "baidu" or savedConfig.provider == "baidu_llm") then
 		cfg.provider = savedConfig.provider
 	end
@@ -3101,7 +3097,6 @@ end
 cfg.translationFlash = autoBool("translationFlash", cfg.translationFlash)
 cfg.adaptive = autoBool("adaptive", cfg.adaptive)
 cfg.glossaryText = autoString("glossaryText", cfg.glossaryText)
-cfg.autoStart = autoBool("autoStart", cfg.autoStart)
 if AUTO and type(AUTO.onlyGuiNames) == "table" then
 	local parts = {}
 	for _, name in ipairs(AUTO.onlyGuiNames) do
@@ -3122,7 +3117,6 @@ local providerDropdown = nil
 local baiduAppIdInput = nil
 local glossaryInput = nil
 local scopeInput = nil
-local autoStartToggle = nil
 local prefetchToggle = nil
 local fxModeDropdown = nil
 local adaptiveToggle = nil
@@ -3275,7 +3269,6 @@ local function syncConfigFromControls()
 	cfg.model = readControlString(modelInput, cfg.model)
 	cfg.glossaryText = readControlString(glossaryInput, cfg.glossaryText)
 	cfg.onlyGuiNamesText = readControlString(scopeInput, cfg.onlyGuiNamesText)
-	cfg.autoStart = readControlBool(autoStartToggle, cfg.autoStart)
 	cfg.prefetchHidden = readControlBool(prefetchToggle, cfg.prefetchHidden)
 	cfg.fxMode = fxModeFromLabel(readControlString(fxModeDropdown, fxModeLabel(cfg.fxMode)))
 	cfg.translationFx = cfg.fxMode ~= "off"
@@ -3327,7 +3320,6 @@ local function saveConfig()
 		fxMode = cfg.fxMode,
 		translationFlash = cfg.translationFlash ~= false,
 		adaptive = cfg.adaptive ~= false,
-		autoStart = cfg.autoStart ~= false,
 	}
 	local encoded = encodeServerSnapshot(data)
 	if type(encoded) ~= "string" then
@@ -3788,15 +3780,6 @@ glossaryInput = ApiTab:Input({
 
 ApiTab:Section({ Title = "配置" })
 
-autoStartToggle = ApiTab:Toggle({
-	Title = "载入配置后自动开始",
-	Desc = "有 API Key 或本地无鉴权接口时生效",
-	Value = cfg.autoStart,
-	Callback = function(v)
-		cfg.autoStart = v == true
-	end,
-})
-
 ApiTab:Button({
 	Title = "保存配置",
 	Icon = "check",
@@ -3908,12 +3891,6 @@ shutdown = function()
 		rawset(env, "__AIUITranslatorWindUI", nil)
 	end
 	cfg.apiKey = ""
-end
-
-if trim(cfg.apiKey) ~= "" and cfg.autoStart ~= false then
-	task.defer(function()
-		applyAndStart()
-	end)
 end
 
 return "AI WindUI Translator loaded"
