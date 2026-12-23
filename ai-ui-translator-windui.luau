@@ -1,22 +1,29 @@
 -- ai-ui-translator-windui.luau
--- v1.0 · 通用 Roblox 客户端 · 界面 AI 翻译（WindUI 版）
+-- v2.0 · 通用 Roblox 客户端 · 界面翻译（WindUI 版）
 --
--- 界面用 WindUI（NyxMods 同款），引擎与独立版 / VapeV4 UI 版一致：
+-- 界面用 WindUI；引擎基于独立版 / VapeV4 UI 版，额外包含缓存池、可调并发、动效与统计：
 --   * 扫描 PlayerGui +（默认）gethui() 里其他脚本的面板
 --   * 译文按「PlaceId + 服务器 JobId」分开缓存，zstd 压缩
+--   * 通用缓存池（ai_ui_translator_cache/pool.json）：跨服务器/跨游戏复用译文
 --   * 可见文本挂属性变化监听，缓存命中即时写回
---   * 2 路并发请求、隐藏界面跳过、写回分批
+--   * 翻译加载动效：扫光 / 液态玻璃 两种样式可切换
+--   * 翻译完成白闪；API Key 可留空（适配本地/云端 Hy-MT3 等无鉴权接口）
+--   * 运行统计：缓存命中率、正在翻译文本预览
+--   * AI 并发数可调（默认 3，范围 1–8）、隐藏界面跳过、写回分批
+--   * 支持 OpenAI 兼容接口、百度通用翻译、百度大模型翻译
+--   * 缓存版本化、自适应调度、按需扫描、扩展占位符、术语表、JSON 约束、逐条写回、失败重试
 -- 用法：执行后 WindUI 窗口里填 API Key（或执行前设置
--- getgenv().__AIUITranslatorConfig，字段同独立版），点“应用配置并开始”。
--- 接口页可选择目标语言，并“一键保存配置”（含 API Key）到执行器工作目录的
+-- getgenv().__AIUITranslatorConfig，字段同独立版），点“应用并开始”。
+-- 接口页可选择目标语言，并“保存配置”（含 API Key）到执行器工作目录的
 -- ai_ui_translator_config/config.json；下次执行自动载入（zstd 压缩）。
 -- 控制对象：getgenv().__AIUITranslatorWindUI
 --   :getEngine().stats / :save() / :stop(true) / :destroy()
 
-local VERSION = "1.0"
+local VERSION = "2.0"
 
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
 local localPlayer = Players.LocalPlayer
 
 local env = (getgenv and getgenv()) or _G
@@ -388,6 +395,41 @@ local function normalizeDynamic(text)
 		breaks[breakCount] = match
 		return "{b" .. colorIndexToLetters(breakCount) .. "}"
 	end)
+	local urls = {}
+	local urlCount = 0
+	out = out:gsub("https?://[%w%-%._~:/?#%[%]@!$&'()*+,;=%%]+", function(match)
+		urlCount = urlCount + 1
+		urls[urlCount] = match
+		return "{u" .. colorIndexToLetters(urlCount) .. "}"
+	end)
+	local emails = {}
+	local emailCount = 0
+	out = out:gsub("[%w%-%._+]+@[%w%-%.]+%.[%a]+", function(match)
+		emailCount = emailCount + 1
+		emails[emailCount] = match
+		return "{e" .. colorIndexToLetters(emailCount) .. "}"
+	end)
+	local mentions = {}
+	local mentionCount = 0
+	out = out:gsub("@[%w_]+", function(match)
+		mentionCount = mentionCount + 1
+		mentions[mentionCount] = match
+		return "{m" .. colorIndexToLetters(mentionCount) .. "}"
+	end)
+	local times = {}
+	local timeCount = 0
+	out = out:gsub("%d%d?:%d%d", function(match)
+		timeCount = timeCount + 1
+		times[timeCount] = match
+		return "{t" .. colorIndexToLetters(timeCount) .. "}"
+	end)
+	local percents = {}
+	local percentCount = 0
+	out = out:gsub("%d+[%.,]?%d*%%", function(match)
+		percentCount = percentCount + 1
+		percents[percentCount] = match
+		return "{p" .. colorIndexToLetters(percentCount) .. "}"
+	end)
 	local nums = {}
 	local numCount = 0
 	out = out:gsub("%d[%d%.,]*", function(match)
@@ -395,22 +437,37 @@ local function normalizeDynamic(text)
 		nums[numCount] = match
 		return "{n" .. numCount .. "}"
 	end)
-	return out, nums, colors, breaks
+	return out, nums, colors, breaks, {
+		u = urls,
+		e = emails,
+		m = mentions,
+		t = times,
+		p = percents,
+	}
 end
 
-local function fillTranslation(template, nums, colors, breaks)
-	local out = template
-	if colors and #colors > 0 then
-		out = out:gsub("{c([A-Z]+)}", function(letters)
+local function restorePlaceholders(out, kind, values)
+	if values and #values > 0 then
+		out = out:gsub("{" .. kind .. "([A-Z]+)}", function(letters)
 			local index = colorLettersToIndex(letters)
-			return colors[index] or ""
+			return values[index] or ""
 		end)
 	end
-	if breaks and #breaks > 0 then
-		out = out:gsub("{b([A-Z]+)}", function(letters)
-			local index = colorLettersToIndex(letters)
-			return breaks[index] or ""
-		end)
+	return out
+end
+
+local function fillTranslation(template, nums, colors, breaks, extras)
+	local out = template
+	for _, kind in ipairs({ "c", "b", "u", "e", "m", "t", "p" }) do
+		local values
+		if kind == "c" then
+			values = colors
+		elseif kind == "b" then
+			values = breaks
+		elseif extras then
+			values = extras[kind]
+		end
+		out = restorePlaceholders(out, kind, values)
 	end
 	return (out:gsub("{n(%d+)}", function(index)
 		local i = tonumber(index) or 0
@@ -424,13 +481,8 @@ local function placeholdersOk(key, translation)
 			return false
 		end
 	end
-	for letters in key:gmatch("{c([A-Z]+)}") do
-		if not translation:find("{c" .. letters .. "}", 1, true) then
-			return false
-		end
-	end
-	for letters in key:gmatch("{b([A-Z]+)}") do
-		if not translation:find("{b" .. letters .. "}", 1, true) then
+	for kind, letters in key:gmatch("{([a-z])([A-Z]+)}") do
+		if not translation:find("{" .. kind .. letters .. "}", 1, true) then
 			return false
 		end
 	end
@@ -448,17 +500,164 @@ end
 
 -- ───────────────────────── AI 请求 ─────────────────────────
 
-local function translateBatch(providers, cfg, keys)
+-- MD5（百度翻译 sign 需要；Roblox 没有内置 MD5）
+local function md5Hex(input)
+	input = tostring(input or "")
+	local bytes = { string.byte(input, 1, #input) }
+	local bitLen = #input * 8
+	bytes[#bytes + 1] = 0x80
+	while (#bytes % 64) ~= 56 do
+		bytes[#bytes + 1] = 0
+	end
+	local low = bitLen % 4294967296
+	local high = math.floor(bitLen / 4294967296)
+	for _ = 1, 4 do
+		bytes[#bytes + 1] = low % 256
+		low = math.floor(low / 256)
+	end
+	for _ = 1, 4 do
+		bytes[#bytes + 1] = high % 256
+		high = math.floor(high / 256)
+	end
+	local shift = {
+		7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+		5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+		4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+		6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+	}
+	local K = {}
+	for i = 1, 64 do
+		K[i] = math.floor(math.abs(math.sin(i)) * 4294967296) % 4294967296
+	end
+	local a0, b0, c0, d0 = 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476
+	for chunk = 1, #bytes, 64 do
+		local M = {}
+		for i = 0, 15 do
+			local j = chunk + i * 4
+			M[i + 1] = bytes[j] + bytes[j + 1] * 256 + bytes[j + 2] * 65536 + bytes[j + 3] * 16777216
+		end
+		local A, B, C, D = a0, b0, c0, d0
+		for i = 1, 64 do
+			local f, g
+			if i <= 16 then
+				f = bit32.bor(bit32.band(B, C), bit32.band(bit32.bnot(B), D))
+				g = i
+			elseif i <= 32 then
+				f = bit32.bor(bit32.band(D, B), bit32.band(bit32.bnot(D), C))
+				g = (5 * (i - 1) + 1) % 16 + 1
+			elseif i <= 48 then
+				f = bit32.bxor(bit32.bxor(B, C), D)
+				g = (3 * (i - 1) + 5) % 16 + 1
+			else
+				f = bit32.bxor(C, bit32.bor(B, bit32.bnot(D)))
+				g = (7 * (i - 1)) % 16 + 1
+			end
+			local temp = (A + f + K[i] + M[g]) % 4294967296
+			A = D
+			D = C
+			C = B
+			B = (B + bit32.lrotate(temp, shift[i])) % 4294967296
+		end
+		a0 = (a0 + A) % 4294967296
+		b0 = (b0 + B) % 4294967296
+		c0 = (c0 + C) % 4294967296
+		d0 = (d0 + D) % 4294967296
+	end
+	local function wordHex(w)
+		local out = ""
+		for _ = 1, 4 do
+			out = out .. string.format("%02x", w % 256)
+			w = math.floor(w / 256)
+		end
+		return out
+	end
+	return wordHex(a0) .. wordHex(b0) .. wordHex(c0) .. wordHex(d0)
+end
+
+local function targetToBaiduCode(target)
+	local t = tostring(target or ""):lower()
+	local map = {
+		["简体中文"] = "zh", ["中文"] = "zh", ["zh"] = "zh", ["chinese"] = "zh",
+		["繁體中文"] = "cht", ["繁体中文"] = "cht", ["繁體"] = "cht", ["cht"] = "cht",
+		["english"] = "en", ["en"] = "en", ["英语"] = "en",
+		["日本語"] = "jp", ["日语"] = "jp", ["日文"] = "jp", ["japanese"] = "jp", ["jp"] = "jp",
+		["한국어"] = "kor", ["韩语"] = "kor", ["韓語"] = "kor", ["korean"] = "kor", ["kor"] = "kor",
+		["русский"] = "ru", ["俄语"] = "ru", ["russian"] = "ru", ["ru"] = "ru",
+		["español"] = "spa", ["spanish"] = "spa", ["西班牙语"] = "spa", ["spa"] = "spa",
+		["français"] = "fra", ["french"] = "fra", ["法语"] = "fra", ["fra"] = "fra",
+		["deutsch"] = "de", ["german"] = "de", ["德语"] = "de", ["de"] = "de",
+		["português"] = "pt", ["portuguese"] = "pt", ["葡萄牙语"] = "pt", ["pt"] = "pt",
+		["ไทย"] = "th", ["thai"] = "th", ["泰语"] = "th", ["th"] = "th",
+		["tiếng việt"] = "vie", ["vietnamese"] = "vie", ["越南语"] = "vie", ["vie"] = "vie",
+		["العربية"] = "ara", ["arabic"] = "ara", ["阿拉伯语"] = "ara", ["ara"] = "ara",
+		["türkçe"] = "tr", ["turkish"] = "tr", ["土耳其语"] = "tr", ["tr"] = "tr",
+		["italiano"] = "it", ["italian"] = "it", ["意大利语"] = "it", ["it"] = "it",
+	}
+	return map[t] or map[tostring(target or "")]
+end
+
+local function isLocalEndpoint(endpoint)
+	return type(endpoint) == "string" and endpoint:match("^https?://(127%.0%.0%.1|localhost|%[::1%])(:%d+)?[/]?") ~= nil
+end
+
+local function providerDefaults(provider)
+	if provider == "baidu" then
+		return "https://fanyi-api.baidu.com/api/trans/vip/translate"
+	elseif provider == "baidu_llm" then
+		return "https://fanyi-api.baidu.com/ait/api/aiTextTranslate"
+	end
+	return "https://api.deepseek.com/chat/completions"
+end
+
+local function glossaryPromptLines(cfg, arrayJson)
+	local glossary = cfg.glossary
+	if type(glossary) ~= "table" then
+		return nil
+	end
+	local lower = arrayJson:lower()
+	local lines = {}
+	for source, target in pairs(glossary) do
+		if type(source) == "string" and type(target) == "string" and lower:find(source:lower(), 1, true) then
+			lines[#lines + 1] = source .. " => " .. target
+			if #lines >= 40 then
+				break
+			end
+		end
+	end
+	if #lines == 0 then
+		return nil
+	end
+	return "Use these term translations consistently: " .. table.concat(lines, "; ")
+end
+
+local function validatePairs(keys, resolver)
+	local result = {}
+	local bad = {}
+	for i, key in ipairs(keys) do
+		local value = resolver(i, key)
+		if type(value) == "string" and value ~= "" and placeholdersOk(key, value) and tagsOk(key, value) then
+			result[key] = value
+		else
+			bad[key] = true
+		end
+	end
+	return result, bad
+end
+
+local function translateOpenAI(providers, cfg, keys)
 	local arrayJson = HttpService:JSONEncode(keys)
 	local systemPrompt = table.concat({
 		"You translate Roblox UI text into " .. cfg.target .. ".",
-		"Input is a JSON array of strings. Return ONLY a JSON array of their translations, same order and same length. No keys, no explanations.",
-		"Keep placeholders like {n1}, {n2}, {cA}, {cB}, {bA} exactly as written, even if word order changes.",
-		"Keep Roblox rich text tags, line breaks, URLs, numbers, user names, usernames and icon ligature names unchanged.",
-		"If a string is already in " .. cfg.target .. " or is a player name/symbol, return it unchanged. Keep UI text short and natural.",
+		"Input: a JSON array of strings. Output: a JSON array of translations only, same order and length.",
+		"Preserve placeholders like {n1}, {cA}, {bA}, Roblox rich text tags, line breaks, URLs, numbers and names exactly as written.",
+		"Return text that is already in " .. cfg.target .. " and player names unchanged. Keep UI wording short and natural.",
 	}, "\n")
+	local glossaryLine = glossaryPromptLines(cfg, arrayJson)
+	if glossaryLine then
+		systemPrompt = systemPrompt .. "\n" .. glossaryLine
+	end
 
-	local body = HttpService:JSONEncode({
+	local requestBody = {
 		model = cfg.model,
 		messages = {
 			{ role = "system", content = systemPrompt },
@@ -466,13 +665,20 @@ local function translateBatch(providers, cfg, keys)
 		},
 		temperature = 0,
 		stream = false,
-	})
+		max_tokens = math.min(4096, math.max(128, math.ceil(#arrayJson * 1.2) + 64)),
+	}
+	if isLocalEndpoint(cfg.endpoint) then
+		requestBody.cache_prompt = true
+	end
+	local body = HttpService:JSONEncode(requestBody)
 
 	local headers = {
 		["Content-Type"] = "application/json",
 		["Accept"] = "application/json",
-		["Authorization"] = "Bearer " .. cfg.apiKey,
 	}
+	if type(cfg.apiKey) == "string" and cfg.apiKey ~= "" then
+		headers["Authorization"] = "Bearer " .. cfg.apiKey
+	end
 
 	local response = httpPost(providers, cfg.endpoint, headers, body)
 	if not response.ok then
@@ -487,7 +693,7 @@ local function translateBatch(providers, cfg, keys)
 		end
 		local hint = ""
 		if response.status == 401 then
-			hint = "（API Key 无效或已过期）"
+			hint = "（API Key 无效/未填）"
 		elseif response.status == 402 then
 			hint = "（账户余额不足）"
 		elseif response.status == 404 then
@@ -567,7 +773,7 @@ local function translateBatch(providers, cfg, keys)
 		map = parsed
 	end
 
-	local result = {}
+	local result, bad = {}, {}
 	for i, key in ipairs(keys) do
 		local value
 		if array then
@@ -575,17 +781,179 @@ local function translateBatch(providers, cfg, keys)
 		elseif map then
 			value = map[key]
 		end
-		if type(value) == "string" and value ~= "" then
-			if not placeholdersOk(key, value) or not tagsOk(key, value) then
-				value = key
-			end
+		if type(value) == "string" and value ~= "" and placeholdersOk(key, value) and tagsOk(key, value) then
 			result[key] = value
 		else
-			result[key] = key
+			bad[key] = true
 		end
 	end
 
-	return result
+	return result, nil, bad
+end
+
+local function translateBaiduRequest(providers, cfg, lines)
+	local toCode = targetToBaiduCode(cfg.target)
+	if not toCode then
+		return nil, "百度翻译不支持目标语言：" .. tostring(cfg.target)
+	end
+	local q = table.concat(lines, "\n")
+	local response
+	local appid = trim(cfg.baiduAppId)
+	local secret = trim(cfg.apiKey)
+	if cfg.provider == "baidu_llm" then
+		if secret == "" then
+			return nil, "缺少百度 API Key"
+		end
+		if appid == "" then
+			return nil, "缺少百度 APP ID"
+		end
+		local headers = {
+			["Content-Type"] = "application/json",
+			["Accept"] = "application/json",
+			["Authorization"] = "Bearer " .. secret,
+		}
+		local body = HttpService:JSONEncode({
+			appid = appid,
+			from = "auto",
+			to = toCode,
+			q = q,
+		})
+		local okCall, first, second = pcall(httpPost, providers, cfg.endpoint, headers, body)
+		if not okCall then
+			return nil, tostring(first)
+		end
+		response = first
+		if not response.ok then
+			return nil, response.error or "HTTP 请求失败"
+		end
+	else
+		if appid == "" or secret == "" then
+			return nil, "缺少百度 APP ID 或密钥"
+		end
+		local salt = tostring(math.random(100000000, 999999999))
+		local sign = md5Hex(appid .. q .. salt .. secret)
+		local form = table.concat({
+			"q=" .. HttpService:UrlEncode(q),
+			"from=auto",
+			"to=" .. toCode,
+			"appid=" .. HttpService:UrlEncode(appid),
+			"salt=" .. salt,
+			"sign=" .. sign,
+		}, "&")
+		local headers = {
+			["Content-Type"] = "application/x-www-form-urlencoded",
+			["Accept"] = "application/json",
+		}
+		local okCall, first, second = pcall(httpPost, providers, cfg.endpoint, headers, form)
+		if not okCall then
+			return nil, tostring(first)
+		end
+		response = first
+		if not response.ok then
+			return nil, response.error or "HTTP 请求失败"
+		end
+	end
+	if response.status ~= 0 and (response.status < 200 or response.status >= 300) then
+		return nil, ("百度 HTTP %d：%s"):format(response.status, tostring(response.body or ""):sub(1, 200))
+	end
+	local okDecode, data = pcall(HttpService.JSONDecode, HttpService, response.body)
+	if not okDecode or type(data) ~= "table" then
+		return nil, "百度返回不是 JSON：" .. tostring(response.body or ""):sub(1, 160)
+	end
+	if data.error_code ~= nil and tostring(data.error_code) ~= "52000" then
+		local code = tostring(data.error_code)
+		local hints = {
+			["54001"] = "签名或 Token 错误",
+			["52003"] = "APPID 未授权",
+			["54003"] = "访问频率受限",
+			["54004"] = "账户余额不足",
+			["54005"] = "长文本请求过于频繁",
+			["59004"] = "QPS 超限",
+			["58001"] = "语言方向不支持",
+			["58004"] = "模型参数错误",
+		}
+		local hint = hints[code] and ("（" .. hints[code] .. "）") or ""
+		return nil, ("百度错误 %s：%s%s"):format(code, tostring(data.error_msg or "未知错误"), hint)
+	end
+	local results = data.trans_result
+	if type(results) ~= "table" then
+		return nil, "百度返回缺少 trans_result"
+	end
+	local dsts = {}
+	for i, item in ipairs(results) do
+		dsts[i] = tostring(item.dst or "")
+	end
+	return dsts
+end
+
+local function translateBaidu(providers, cfg, keys)
+	local allLines, owners = {}, {}
+	local ownerLines = {}
+	for idx, key in ipairs(keys) do
+		key = tostring(key or ""):gsub("\r", "")
+		local parts = {}
+		local start = 1
+		for i = 1, #key do
+			if key:sub(i, i) == "\n" then
+				parts[#parts + 1] = key:sub(start, i - 1)
+				start = i + 1
+			end
+		end
+		parts[#parts + 1] = key:sub(start)
+		ownerLines[idx] = {}
+		for _, line in ipairs(parts) do
+			if line == "" then
+				ownerLines[idx][#ownerLines[idx] + 1] = ""
+			else
+				allLines[#allLines + 1] = line
+				owners[#owners + 1] = idx
+			end
+		end
+	end
+	local cursor = 1
+	while cursor <= #allLines do
+		local chunk, ownerChunk = {}, {}
+		local size = 0
+		while cursor <= #allLines do
+			local line = allLines[cursor]
+			if #line > 6000 then
+				return nil, "百度单条文本超过 6000 字符"
+			end
+			if #chunk > 0 and size + #line + 1 > 1800 then
+				break
+			end
+			chunk[#chunk + 1] = line
+			ownerChunk[#ownerChunk + 1] = owners[cursor]
+			size = size + #line + 1
+			cursor = cursor + 1
+		end
+		local dsts, err = translateBaiduRequest(providers, cfg, chunk)
+		if not dsts then
+			return nil, err
+		end
+		if #dsts ~= #chunk then
+			return nil, "百度返回行数与请求不一致"
+		end
+		for j, dst in ipairs(dsts) do
+			local owner = ownerChunk[j]
+			ownerLines[owner][#ownerLines[owner] + 1] = dst
+		end
+	end
+	local result, bad = validatePairs(keys, function(idx)
+		local lines = ownerLines[idx]
+		if not lines then
+			return nil
+		end
+		return table.concat(lines, "\n")
+	end)
+	return result, nil, bad
+end
+
+local function translateBatch(providers, cfg, keys)
+	if cfg.provider == "baidu" or cfg.provider == "baidu_llm" then
+		return translateBaidu(providers, cfg, keys)
+	end
+	return translateOpenAI(providers, cfg, keys)
 end
 
 -- ───────────────────────── 持久化翻译缓存 ─────────────────────────
@@ -598,6 +966,45 @@ local LEGACY_ENV_KEY = "__AIUITranslatorCache"
 local LEGACY_CACHE_FILE = "ai_ui_translator_cache.json"
 local MAX_CACHE_PER_SCOPE = 20000
 local MAX_CACHE_FILE_BYTES = 8 * 1024 * 1024
+local CACHE_SCHEMA_VERSION = "v2"
+local PROMPT_VERSION = "p3"
+
+local function hashText(text)
+	local h = 0
+	text = tostring(text or "")
+	for i = 1, #text do
+		h = (h * 31 + string.byte(text, i)) % 2147483647
+	end
+	return h
+end
+
+local function parseGlossary(text)
+	local map = {}
+	for part in tostring(text or ""):gmatch("[^;\n|]+") do
+		local source, target = part:match("^(.-)%s*=%s*(.+)$")
+		if source and target then
+			source = trim(source)
+			target = trim(target)
+			if source ~= "" and target ~= "" then
+				map[source] = target
+			end
+		end
+	end
+	return map
+end
+
+local function makeCacheNamespace(cfg)
+	local provider = cfg.provider or "openai"
+	local model = provider == "openai" and tostring(cfg.model or "") or provider
+	return table.concat({
+		tostring(cfg.target or ""),
+		provider,
+		model,
+		PROMPT_VERSION,
+		CACHE_SCHEMA_VERSION,
+		tostring(hashText(cfg.glossaryText or "")),
+	}, "|")
+end
 
 local function readExecutorFile(name)
 	local readFile = rawget(env, "readfile") or rawget(_G, "readfile")
@@ -791,6 +1198,153 @@ local function saveServerCache(serverCache, placeId, jobId)
 	return false
 end
 
+-- 通用缓存池：跨服务器/跨游戏共享的译文池，按目标语言分组
+--   ai_ui_translator_cache/pool.json（同样 zstd 压缩，不保存 API Key）
+local POOL_FILE = CACHE_ROOT .. "/pool.json"
+local POOL_ENV_KEY = "__AIUITranslatorPoolCache"
+local POOL_LRU_ENV_KEY = "__AIUITranslatorPoolLRU"
+local POOL_SEQ_ENV_KEY = "__AIUITranslatorPoolSeq"
+local MAX_POOL_PER_LANGUAGE = 50000
+local MAX_POOL_FILE_BYTES = 16 * 1024 * 1024
+
+local function touchPoolKey(namespace, key)
+	local lru = rawget(env, POOL_LRU_ENV_KEY)
+	if type(lru) ~= "table" then
+		lru = {}
+		rawset(env, POOL_LRU_ENV_KEY, lru)
+	end
+	local seq = (rawget(env, POOL_SEQ_ENV_KEY) or 0) + 1
+	rawset(env, POOL_SEQ_ENV_KEY, seq)
+	local ns = lru[namespace]
+	if type(ns) ~= "table" then
+		ns = {}
+		lru[namespace] = ns
+	end
+	ns[key] = seq
+end
+
+local function loadPoolCache()
+	local pool = rawget(env, POOL_ENV_KEY)
+	if type(pool) ~= "table" then
+		pool = {}
+	end
+	local lru = rawget(env, POOL_LRU_ENV_KEY)
+	if type(lru) ~= "table" then
+		lru = {}
+	end
+	local content = readExecutorFile(POOL_FILE)
+	if content and #content > 0 and #content <= MAX_POOL_FILE_BYTES then
+		local data = decodeCacheContent(content)
+		if type(data) == "table" then
+			for language, sourceMap in pairs(data) do
+				if type(language) == "string" and type(sourceMap) == "table" then
+					if language == "__lru" then
+						for ns, nsLru in pairs(sourceMap) do
+							if type(ns) == "string" and type(nsLru) == "table" then
+								local targetLru = lru[ns]
+								if type(targetLru) ~= "table" then
+									targetLru = {}
+									lru[ns] = targetLru
+								end
+								for source, seq in pairs(nsLru) do
+									if type(source) == "string" and type(seq) == "number" and (targetLru[source] == nil or seq > targetLru[source]) then
+										targetLru[source] = seq
+									end
+								end
+							end
+						end
+					else
+					local targetMap = pool[language]
+					if type(targetMap) ~= "table" then
+						targetMap = {}
+						pool[language] = targetMap
+					end
+					for source, translation in pairs(sourceMap) do
+						if type(source) == "string" and type(translation) == "string" and targetMap[source] == nil then
+							targetMap[source] = translation
+						end
+					end
+					end
+				end
+			end
+		end
+	end
+	rawset(env, POOL_ENV_KEY, pool)
+	rawset(env, POOL_LRU_ENV_KEY, lru)
+	return pool
+end
+
+local function makePoolSnapshot(pool)
+	local snapshot = {}
+	local lru = rawget(env, POOL_LRU_ENV_KEY)
+	local lruSnapshot = {}
+	for language, scope in pairs(pool) do
+		if type(language) == "string" and type(scope) == "table" then
+			local items = {}
+			local count = 0
+			local nsLru = type(lru) == "table" and type(lru[language]) == "table" and lru[language] or {}
+			for source, translation in pairs(scope) do
+				if type(source) == "string" and type(translation) == "string" and source ~= translation then
+					count = count + 1
+					items[#items + 1] = { source = source, translation = translation, touch = type(nsLru[source]) == "number" and nsLru[source] or 0 }
+				end
+			end
+			if count > 0 then
+				if count > MAX_POOL_PER_LANGUAGE then
+					table.sort(items, function(a, b)
+						return a.touch > b.touch
+					end)
+					count = MAX_POOL_PER_LANGUAGE
+				end
+				local entries = {}
+				local keptLru = {}
+				for i = 1, count do
+					local item = items[i]
+					entries[item.source] = item.translation
+					if item.touch > 0 then
+						keptLru[item.source] = item.touch
+					end
+				end
+				snapshot[language] = entries
+				if next(keptLru) then
+					lruSnapshot[language] = keptLru
+				end
+			end
+		end
+	end
+	if next(lruSnapshot) then
+		snapshot["__lru"] = lruSnapshot
+	end
+	return snapshot
+end
+
+local function savePoolCache(pool)
+	if type(pool) ~= "table" then
+		return false
+	end
+	local snapshot = makePoolSnapshot(pool)
+	if countTableKeys(snapshot) == 0 then
+		return true
+	end
+	ensureFolder(CACHE_ROOT)
+	local encoded = encodeServerSnapshot(snapshot)
+	if type(encoded) == "string" and #encoded <= MAX_POOL_FILE_BYTES then
+		return writeExecutorFile(POOL_FILE, encoded) == true
+	end
+	return false
+end
+
+local function getPoolScope(target)
+	local pool = loadPoolCache()
+	local targetKey = tostring(target or "")
+	local scope = pool[targetKey]
+	if type(scope) ~= "table" then
+		scope = {}
+		pool[targetKey] = scope
+	end
+	return pool, scope
+end
+
 local function getSharedCache(placeId, jobId)
 	local shared = rawget(env, CACHE_ENV_KEY)
 	if type(shared) ~= "table" then
@@ -906,13 +1460,13 @@ end
 local function createEngine(cfg, ui)
 	local providers = getProviders()
 	if #providers == 0 then
-		ui.setStatus("当前执行器没有 request / http_request，无法调用 AI 接口。", true)
+		ui.setStatus("执行器没有可用的 HTTP POST 函数", true)
 		return nil
 	end
 
 	local playerGui = localPlayer:WaitForChild("PlayerGui", 15)
 	if not playerGui then
-		ui.setStatus("找不到 PlayerGui。", true)
+		ui.setStatus("未找到 PlayerGui", true)
 		return nil
 	end
 
@@ -926,6 +1480,11 @@ local function createEngine(cfg, ui)
 			skipped = 0,
 			hotRequests = 0,
 			bulkRequests = 0,
+			cacheHits = 0,
+			aiKeys = 0,
+			invalidRetries = 0,
+			totalMs = 0,
+			lastMs = 0,
 		},
 		lastError = nil,
 		failCount = 0,
@@ -947,6 +1506,11 @@ local function createEngine(cfg, ui)
 	local hotSet = {}
 	local hotTargets = {}
 	local inflightKeys = {}
+	local singlePending = {}
+	local singleOnly = {}
+	local invalidRetries = {}
+	local freshUntil = {}
+	local keyText = {}
 	local textSignals = {}
 	local layerSignals = {}
 	local textSignalLast = {}
@@ -958,18 +1522,37 @@ local function createEngine(cfg, ui)
 	local trackedCount = 0
 	local scanRoots = {}
 	local WRITE_CHUNK = 40
-	local MAX_CONCURRENT_REQUESTS = 3
-	local MAX_BULK_REQUESTS = 2
+	local MAX_CONCURRENT_REQUESTS = math.max(1, math.floor(clampNumber(cfg.concurrency, 3, 1, 8)))
+	local MAX_BULK_REQUESTS = math.max(1, MAX_CONCURRENT_REQUESTS - 1)
 	local HOT_BATCH_MAX = 4
 	local HOT_MAX_CHARS = 1500
+	local adaptive = {
+		limit = cfg.adaptive == false and MAX_CONCURRENT_REQUESTS or math.min(MAX_CONCURRENT_REQUESTS, (cfg.provider == "openai" and 2 or 1)),
+		batch = clampNumber(cfg.maxBatch, 32, 1, 60),
+		streak = 0,
+	}
+	adaptive.limit = math.max(1, math.floor(adaptive.limit))
 
 	local placeId = game.PlaceId
 	local jobId = game.JobId
 	local sharedCache, serverKey = getSharedCache(placeId, jobId)
-	local cache = getCacheScope(sharedCache, serverKey, cfg.target)
+	local cacheNamespace = makeCacheNamespace(cfg)
+	local cache = getCacheScope(sharedCache, serverKey, cacheNamespace)
+	local poolCache, poolScope = getPoolScope(cacheNamespace)
 	local cacheSaveScheduled = false
 	local lastCacheSaveAt = os.clock()
 	local CACHE_SAVE_INTERVAL = 20
+
+	local function getCached(key)
+		local value = cache[key]
+		if value == nil then
+			value = poolScope[key]
+			if value ~= nil then
+				touchPoolKey(cacheNamespace, key)
+			end
+		end
+		return value
+	end
 
 	local function saveCacheNow()
 		lastCacheSaveAt = os.clock()
@@ -977,6 +1560,7 @@ local function createEngine(cfg, ui)
 		if type(serverCache) == "table" then
 			saveServerCache(serverCache, placeId, jobId)
 		end
+		savePoolCache(poolCache)
 	end
 
 	local function scheduleCacheSave()
@@ -987,12 +1571,23 @@ local function createEngine(cfg, ui)
 		local waitSeconds = math.max(1, CACHE_SAVE_INTERVAL - (os.clock() - lastCacheSaveAt))
 		task.delay(waitSeconds, function()
 			cacheSaveScheduled = false
-			saveCacheNow()
+			if engine.running then
+				saveCacheNow()
+			end
 		end)
 	end
 
 	engine.stats.translated = countTableKeys(cache)
+	for key in pairs(poolScope) do
+		if cache[key] == nil then
+			engine.stats.translated = engine.stats.translated + 1
+		end
+	end
 	engine.cache = cache
+	engine.pool = poolScope
+	engine.cacheKey = cacheNamespace
+	engine.adaptive = adaptive
+	engine.concurrency = MAX_CONCURRENT_REQUESTS
 
 	local function rememberConnection(connection)
 		connections[#connections + 1] = connection
@@ -1016,6 +1611,291 @@ local function createEngine(cfg, ui)
 		return nil
 	end
 
+	-- 翻译加载动效：待翻译文本上覆盖一层流动高亮（类似 Telegram 翻译中的效果）
+	local FX_NAME = "__AIUITransFX"
+	local fxByInst = {}
+	local FLASH_NAME = "__AIUITransFlash"
+	local flashByInst = {}
+
+	local function fxModeOf()
+		local mode = cfg.fxMode
+		if mode ~= "shimmer" and mode ~= "glass" and mode ~= "off" then
+			mode = cfg.translationFx == false and "off" or "shimmer"
+		end
+		return mode
+	end
+
+	local function isTextBoxFocused(inst)
+		if inst:IsA("TextBox") then
+			local ok, focused = pcall(function()
+				return inst:IsFocused()
+			end)
+			return ok and focused == true
+		end
+		return false
+	end
+
+	local function releaseFx(inst, fade)
+		if inst == nil then
+			return
+		end
+		local entry = fxByInst[inst]
+		if not entry then
+			return
+		end
+		fxByInst[inst] = nil
+		local frame = entry.frame
+		if not frame or not frame.Parent then
+			return
+		end
+		if fade and entry.mode ~= "glass" then
+			local okTween, tween = pcall(function()
+				return TweenService:Create(frame, TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+					BackgroundTransparency = 1,
+				})
+			end)
+			if okTween and tween then
+				tween:Play()
+			end
+			task.delay(0.3, function()
+				if frame.Parent then
+					frame:Destroy()
+				end
+			end)
+		else
+			frame:Destroy()
+		end
+	end
+
+	local function releaseAllFx()
+		local list = {}
+		for inst in pairs(fxByInst) do
+			list[#list + 1] = inst
+		end
+		for _, inst in ipairs(list) do
+			releaseFx(inst, false)
+		end
+		fxByInst = {}
+		for inst, frame in pairs(flashByInst) do
+			if frame and frame.Parent then
+				frame:Destroy()
+			end
+			flashByInst[inst] = nil
+		end
+		flashByInst = {}
+	end
+
+	local function releaseFlash(inst)
+		local frame = flashByInst[inst]
+		flashByInst[inst] = nil
+		if frame and frame.Parent then
+			frame:Destroy()
+		end
+	end
+
+	-- 翻译完成白闪：新译文写回时短暂盖一层白色并淡出
+	local function playFlash(inst)
+		if cfg.translationFlash == false or not engine.running or engine.paused or isTextBoxFocused(inst) then
+			return
+		end
+		releaseFlash(inst)
+		local okFrame, frame = pcall(Instance.new, "Frame")
+		if not okFrame or not frame then
+			return
+		end
+		frame.Name = FLASH_NAME
+		frame.Size = UDim2.new(1, 0, 1, 0)
+		frame.Position = UDim2.new(0, 0, 0, 0)
+		frame.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+		frame.BackgroundTransparency = 0.4
+		frame.BorderSizePixel = 0
+		frame.Active = false
+		frame.ZIndex = math.max(1, math.floor(tonumber(inst.ZIndex) or 1)) + 2
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 4)
+		pcall(function()
+			corner.Parent = frame
+		end)
+		local okParent = pcall(function()
+			frame.Parent = inst
+		end)
+		if not okParent or not frame.Parent then
+			frame:Destroy()
+			return
+		end
+		flashByInst[inst] = frame
+		local okTween, tween = pcall(function()
+			return TweenService:Create(frame, TweenInfo.new(0.35, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+				BackgroundTransparency = 1,
+			})
+		end)
+		if okTween and tween then
+			tween:Play()
+		end
+		task.delay(0.4, function()
+			if flashByInst[inst] == frame then
+				flashByInst[inst] = nil
+			end
+			if frame.Parent then
+				frame:Destroy()
+			end
+		end)
+		pcall(function()
+			frame.Destroying:Connect(function()
+				if flashByInst[inst] == frame then
+					flashByInst[inst] = nil
+				end
+			end)
+		end)
+	end
+
+	local function showFx(inst)
+		local mode = fxModeOf()
+		if mode == "off" or not engine.running or engine.paused or isTextBoxFocused(inst) then
+			return
+		end
+		if fxByInst[inst] then
+			return
+		end
+		local okFrame, frame = pcall(Instance.new, "Frame")
+		if not okFrame or not frame then
+			return
+		end
+		frame.Name = FX_NAME
+		frame.BorderSizePixel = 0
+		frame.Active = false
+		frame.ZIndex = math.max(1, math.floor(tonumber(inst.ZIndex) or 1)) + 1
+		local gradient = Instance.new("UIGradient")
+		local tweens = {}
+		if mode == "glass" then
+			frame.Size = UDim2.new(1, 12, 1, 8)
+			frame.Position = UDim2.new(0, -6, 0, -4)
+			frame.BackgroundColor3 = Color3.fromRGB(214, 232, 255)
+			frame.BackgroundTransparency = 0.78
+			frame.ClipsDescendants = true
+			local corner = Instance.new("UICorner")
+			corner.CornerRadius = UDim.new(0, 12)
+			pcall(function()
+				corner.Parent = frame
+			end)
+			local stroke = Instance.new("UIStroke")
+			stroke.Color = Color3.fromRGB(255, 255, 255)
+			stroke.Transparency = 0.35
+			stroke.Thickness = 1.4
+			pcall(function()
+				stroke.Parent = frame
+			end)
+			gradient.Color = ColorSequence.new({
+				ColorSequenceKeypoint.new(0, Color3.fromRGB(235, 245, 255)),
+				ColorSequenceKeypoint.new(0.5, Color3.fromRGB(170, 215, 255)),
+				ColorSequenceKeypoint.new(1, Color3.fromRGB(235, 245, 255)),
+			})
+			gradient.Transparency = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, 0.88),
+				NumberSequenceKeypoint.new(0.5, 0.7),
+				NumberSequenceKeypoint.new(1, 0.88),
+			})
+			gradient.Rotation = 20
+			gradient.Offset = Vector2.new(-1, 0)
+			local okGradient = pcall(function()
+				gradient.Parent = frame
+			end)
+			if not okGradient then
+				frame:Destroy()
+				return
+			end
+			local function blob(size, position, target, duration, tint)
+				local b = Instance.new("Frame")
+				b.Size = UDim2.new(0, size, 0, size)
+				b.Position = position
+				b.BackgroundColor3 = tint or Color3.fromRGB(255, 255, 255)
+				b.BackgroundTransparency = 0.5
+				b.BorderSizePixel = 0
+				b.Active = false
+				b.ZIndex = frame.ZIndex + 1
+				local c = Instance.new("UICorner")
+				c.CornerRadius = UDim.new(1, 0)
+				pcall(function()
+					c.Parent = b
+				end)
+				pcall(function()
+					b.Parent = frame
+				end)
+				local tw = TweenService:Create(b, TweenInfo.new(duration, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), {
+					Position = target,
+				})
+				tw:Play()
+				tweens[#tweens + 1] = tw
+			end
+			blob(14, UDim2.new(0.1, 0, 0.15, 0), UDim2.new(0.78, 0, 0.62, 0), 1.7)
+			blob(9, UDim2.new(0.78, 0, 0.62, 0), UDim2.new(0.18, 0, 0.28, 0), 2.1)
+			blob(7, UDim2.new(0.45, 0, 0.6, 0), UDim2.new(0.35, 0, 0.12, 0), 1.4, Color3.fromRGB(190, 225, 255))
+		else
+			frame.Size = UDim2.new(1, 0, 1, 0)
+			frame.Position = UDim2.new(0, 0, 0, 0)
+			frame.BackgroundColor3 = Color3.fromRGB(62, 166, 255)
+			frame.BackgroundTransparency = 0
+			gradient.Color = ColorSequence.new({
+				ColorSequenceKeypoint.new(0, Color3.fromRGB(62, 166, 255)),
+				ColorSequenceKeypoint.new(0.5, Color3.fromRGB(190, 230, 255)),
+				ColorSequenceKeypoint.new(1, Color3.fromRGB(62, 166, 255)),
+			})
+			gradient.Transparency = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, 1),
+				NumberSequenceKeypoint.new(0.35, 1),
+				NumberSequenceKeypoint.new(0.5, 0.4),
+				NumberSequenceKeypoint.new(0.65, 1),
+				NumberSequenceKeypoint.new(1, 1),
+			})
+			gradient.Offset = Vector2.new(-1, 0)
+			local okGradient = pcall(function()
+				gradient.Parent = frame
+			end)
+			if not okGradient then
+				frame:Destroy()
+				return
+			end
+			local corner = Instance.new("UICorner")
+			corner.CornerRadius = UDim.new(0, 4)
+			pcall(function()
+				corner.Parent = frame
+			end)
+		end
+
+		local okParent = pcall(function()
+			frame.Parent = inst
+		end)
+		if not okParent or not frame.Parent then
+			frame:Destroy()
+			return
+		end
+
+		local okTween, tween = pcall(function()
+			if mode == "glass" then
+				return TweenService:Create(gradient, TweenInfo.new(2.0, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), {
+					Offset = Vector2.new(1, 0),
+				})
+			end
+			return TweenService:Create(gradient, TweenInfo.new(1.1, Enum.EasingStyle.Linear, Enum.EasingDirection.In, -1, false), {
+				Offset = Vector2.new(1, 0),
+			})
+		end)
+		if okTween and tween then
+			tween:Play()
+			tweens[#tweens + 1] = tween
+		end
+
+		fxByInst[inst] = { frame = frame, gradient = gradient, mode = mode, tweens = tweens }
+		pcall(function()
+			frame.Destroying:Connect(function()
+				local current = fxByInst[inst]
+				if current and current.frame == frame then
+					fxByInst[inst] = nil
+				end
+			end)
+		end)
+	end
+
 	local function addInstance(inst)
 		if not inst:IsA("GuiObject") then
 			return
@@ -1036,6 +1916,7 @@ local function createEngine(cfg, ui)
 	end
 
 	local function removeInstance(inst)
+		releaseFx(inst, false)
 		local connection = textSignals[inst]
 		if connection then
 			pcall(function()
@@ -1140,7 +2021,7 @@ local function createEngine(cfg, ui)
 	end
 
 	if not foundRoot then
-		ui.setStatus("没有找到要扫描的界面（onlyGuiNames 可能写错了）。", true)
+		ui.setStatus("未找到匹配的界面，请检查“仅扫描这些界面”", true)
 		return nil
 	end
 
@@ -1153,11 +2034,14 @@ local function createEngine(cfg, ui)
 		targets[inst] = prop
 	end
 
-	local function enqueue(key, hot, inst, prop)
+	local function enqueue(key, hot, inst, prop, text)
+		if type(text) == "string" and text ~= "" and keyText[key] == nil then
+			keyText[key] = text
+		end
 		if hot and inst then
 			rememberHotTarget(key, inst, prop)
 		end
-		if pendingSet[key] or cache[key] ~= nil or inflightKeys[key] then
+		if pendingSet[key] or getCached(key) ~= nil or inflightKeys[key] then
 			if pendingSet[key] and hot and not hotSet[key] and not inflightKeys[key] then
 				for i = 1, #pending do
 					if pending[i] == key then
@@ -1181,30 +2065,33 @@ local function createEngine(cfg, ui)
 		engine.wakeWorker = true
 	end
 
-	-- 返回：lead, core, tail, 旧归一化(含颜色), 旧数字, 新归一化, 新数字, 新颜色
+	-- 返回：lead, core, tail, 旧归一化, 旧数字, 新归一化, 新数字, 新颜色, 新换行, 额外占位符
 	local function prepare(cur)
 		local lead, core, tail = splitSpace(cur)
 		if core == "" then
 			return nil
 		end
 		local oldNorm, oldNums = normalizeNumbers(core)
-		local newNorm, newNums, newColors, newBreaks = normalizeDynamic(core)
-		return lead, core, tail, oldNorm, oldNums, newNorm, newNums, newColors, newBreaks
+		local newNorm, newNums, newColors, newBreaks, newExtras = normalizeDynamic(core)
+		return lead, core, tail, oldNorm, oldNums, newNorm, newNums, newColors, newBreaks, newExtras
 	end
 
 	local function process(inst, prop, cur, hot)
 		local wrote = false
-		local lead, core, tail, oldNorm, oldNums, newNorm, newNums, newColors, newBreaks = prepare(cur)
+		local lead, core, tail, oldNorm, oldNums, newNorm, newNums, newColors, newBreaks, newExtras = prepare(cur)
 		if not lead then
+			releaseFx(inst, false)
 			return
 		end
 		if isIconLabel(inst, core) then
+			releaseFx(inst, false)
 			return
 		end
 
 		local state = states[inst]
 		if state then
 			if state.applied == cur then
+				releaseFx(inst, true)
 				return
 			end
 		end
@@ -1215,17 +2102,25 @@ local function createEngine(cfg, ui)
 		end
 
 		local translated = nil
-		local template = cache[newNorm]
+		local templateKey = newNorm
+		local template = getCached(newNorm)
 		if template ~= nil then
-			translated = fillTranslation(template, newNums, newColors, newBreaks)
+			translated = fillTranslation(template, newNums, newColors, newBreaks, newExtras)
 		else
-			local oldTemplate = cache[oldNorm]
+			local oldTemplate = getCached(oldNorm)
 			if oldTemplate ~= nil then
+				templateKey = oldNorm
 				translated = fillTranslation(oldTemplate, oldNums)
 			end
 		end
+		if translated == nil and type(cfg.glossary) == "table" and type(cfg.glossary[core]) == "string" then
+			translated = cfg.glossary[core]
+		end
 
 		if translated ~= nil then
+			releaseFx(inst, true)
+			local freshAt = freshUntil[templateKey]
+			local isFresh = freshAt ~= nil and os.clock() <= freshAt
 			if translated == cur then
 				-- 译文和原文相同（例如模型判断无需翻译），标记为已处理
 				state.applied = cur
@@ -1258,6 +2153,11 @@ local function createEngine(cfg, ui)
 				end
 				wrote = true
 			end
+			if isFresh then
+				playFlash(inst)
+			else
+				engine.stats.cacheHits = engine.stats.cacheHits + 1
+			end
 
 			state.orig = cur
 			state.applied = newText
@@ -1265,7 +2165,10 @@ local function createEngine(cfg, ui)
 			state.lastApply = os.clock()
 		else
 			if shouldTranslate(core, cfg.target) then
-				enqueue(newNorm, hot, inst, prop)
+				showFx(inst)
+				enqueue(newNorm, hot, inst, prop, core)
+			else
+				releaseFx(inst, false)
 			end
 			state.orig = cur
 			state.origCore = core
@@ -1471,7 +2374,7 @@ local function createEngine(cfg, ui)
 		if not engine.running or engine.paused or cfg.prefetchHidden ~= true then
 			return
 		end
-		if #pending > 0 or #hotPending > 0 or engine.activeRequests > 0 then
+		if #pending > 0 or #hotPending > 0 or #singlePending > 0 or engine.activeRequests > 0 then
 			return
 		end
 		local checked = 0
@@ -1495,11 +2398,11 @@ local function createEngine(cfg, ui)
 					if ok and type(cur) == "string" and cur ~= "" then
 						local lead, core, tail, oldNorm, oldNums, newNorm, newNums, newColors, newBreaks = prepare(cur)
 						if lead and not isIconLabel(inst, core)
-							and cache[newNorm] == nil and cache[oldNorm] == nil
+							and getCached(newNorm) == nil and getCached(oldNorm) == nil
 							and shouldTranslate(core, cfg.target)
 							and not pendingSet[newNorm] and not inflightKeys[newNorm]
 							and not isVisibleNow(inst) then
-							enqueue(newNorm, false)
+							enqueue(newNorm, false, nil, nil, core)
 							queued = queued + 1
 						end
 					end
@@ -1525,7 +2428,7 @@ local function createEngine(cfg, ui)
 		local rest = {}
 		local charCount = 0
 		for _, key in ipairs(queue) do
-			if cache[key] ~= nil then
+			if getCached(key) ~= nil then
 				pendingSet[key] = nil
 				hotSet[key] = nil
 			elseif #batch < maxCount and (charCount == 0 or charCount + #key <= maxChars) then
@@ -1540,12 +2443,27 @@ local function createEngine(cfg, ui)
 		return batch, rest
 	end
 
+	local function claimSingle()
+		for i = 1, #singlePending do
+			local key = table.remove(singlePending, i)
+			if getCached(key) == nil and not inflightKeys[key] then
+				pendingSet[key] = nil
+				inflightKeys[key] = true
+				return { key }
+			end
+			pendingSet[key] = nil
+		end
+		return nil
+	end
+
 	local function requeueBatch(batch, isHot)
 		for _, key in ipairs(batch) do
 			inflightKeys[key] = nil
-			if cache[key] == nil and not pendingSet[key] then
+			if getCached(key) == nil and not pendingSet[key] then
 				pendingSet[key] = true
-				if isHot then
+				if singleOnly[key] then
+					singlePending[#singlePending + 1] = key
+				elseif isHot then
 					hotSet[key] = true
 					hotPending[#hotPending + 1] = key
 				else
@@ -1560,10 +2478,49 @@ local function createEngine(cfg, ui)
 			return
 		end
 		engine.trackedCount = trackedCount
-		engine.pendingCount = #pending + #hotPending
+		engine.pendingCount = #pending + #hotPending + #singlePending
+
+		local function buildPreview()
+			local preview = {}
+			local total = #hotPending + #pending + #singlePending
+			local function add(key)
+				local text = keyText[key] or key
+				text = tostring(text):gsub("%s+", " ")
+				if #text > 36 then
+					text = text:sub(1, 36) .. "…"
+				end
+				preview[#preview + 1] = text
+			end
+			for _, key in ipairs(hotPending) do
+				if #preview < 3 then
+					add(key)
+				end
+			end
+			for _, key in ipairs(pending) do
+				if #preview < 3 then
+					add(key)
+				end
+			end
+			for _, key in ipairs(singlePending) do
+				if #preview < 3 then
+					add(key)
+				end
+			end
+			for key in pairs(inflightKeys) do
+				total = total + 1
+				if #preview < 3 then
+					add(key)
+				end
+			end
+			if #preview == 0 then
+				return engine.paused and "已暂停" or "空闲"
+			end
+			local more = total - #preview
+			return "正在翻译：" .. table.concat(preview, " | ") .. (more > 0 and (" (+" .. more .. ")") or "")
+		end
 
 		local parts = {
-			("已监控 %d 个文本 · 已翻译 %d 条"):format(trackedCount, engine.stats.translated),
+			("已监控 %d 个文本 · 已译缓存 %d 条"):format(trackedCount, engine.stats.translated),
 		}
 		if #hotPending > 0 then
 			parts[#parts + 1] = ("热队列 %d"):format(#hotPending)
@@ -1571,8 +2528,8 @@ local function createEngine(cfg, ui)
 		if #pending > 0 then
 			parts[#parts + 1] = ("待处理 %d"):format(#pending)
 		end
-		if engine.inFlight then
-			parts[#parts + 1] = "请求中"
+		if engine.activeRequests > 0 then
+			parts[#parts + 1] = ("请求中 %d/%d"):format(engine.activeRequests, adaptive.limit)
 		end
 		if engine.paused then
 			parts[#parts + 1] = "已暂停"
@@ -1581,26 +2538,60 @@ local function createEngine(cfg, ui)
 		if engine.lastError then
 			message = message .. "\n错误：" .. engine.lastError:sub(1, 180)
 		end
+		engine.statusText = redact(message, cfg.apiKey)
 		ui.setStatus(redact(message, cfg.apiKey), engine.lastError ~= nil)
+		local previewText = buildPreview()
+		engine.previewText = previewText
+		if ui.setPreview then
+			ui.setPreview(previewText)
+		end
+		if ui.setStats then
+			local lookups = engine.stats.cacheHits + engine.stats.aiKeys
+			local hitRate = lookups > 0 and math.floor(engine.stats.cacheHits * 100 / lookups + 0.5) or 0
+			local avgMs = engine.stats.requests > 0 and math.floor(engine.stats.totalMs / engine.stats.requests) or 0
+			local statsMessage = ("缓存命中率 %d%%（缓存 %d / AI %d） · 已译缓存 %d · 请求 %d（热 %d / 普通 %d） · 平均 %dms · 并发 %d/%d · 批量 %d · 错误 %d · 重试 %d"):format(
+				hitRate,
+				engine.stats.cacheHits,
+				engine.stats.aiKeys,
+				engine.stats.translated,
+				engine.stats.requests,
+				engine.stats.hotRequests,
+				engine.stats.bulkRequests,
+				avgMs,
+				adaptive.limit,
+				MAX_CONCURRENT_REQUESTS,
+				adaptive.batch,
+				engine.stats.errors,
+				engine.stats.invalidRetries
+			)
+			engine.statsText = statsMessage
+			ui.setStats(redact(statsMessage, cfg.apiKey))
+		end
 	end
 
 	local function scanLoop()
+		local lastSweep = 0
+		local sweepInterval = math.max(2, cfg.pollInterval * 10)
 		while engine.running do
 			if not engine.paused then
-				local ok, err = pcall(scanOnce)
-				if not ok then
-					reportError("扫描出错：" .. tostring(err))
+				local now = os.clock()
+				if engine.wakeScan or now - lastSweep >= sweepInterval then
+					engine.wakeScan = false
+					lastSweep = now
+					local ok, err = pcall(scanOnce)
+					if not ok then
+						reportError("扫描出错：" .. tostring(err))
+					end
+					refreshStatus()
 				end
-				refreshStatus()
 			end
 			local waited = 0
-			while engine.running and waited < cfg.pollInterval do
+			while engine.running and waited < 0.5 do
 				if engine.wakeScan and not engine.paused then
-					engine.wakeScan = false
 					break
 				end
-				task.wait(0.1)
-				waited = waited + 0.1
+				task.wait(0.05)
+				waited = waited + 0.05
 			end
 		end
 	end
@@ -1614,19 +2605,22 @@ local function createEngine(cfg, ui)
 			if engine.paused or os.clock() < engine.nextTryAt then
 				continue
 			end
-			if engine.activeRequests >= MAX_CONCURRENT_REQUESTS then
+			if engine.activeRequests >= adaptive.limit then
 				continue
 			end
 
-			local batch = {}
+			local batch = nil
 			local isHot = false
-			if #hotPending > 0 then
+			local singleBatch = claimSingle()
+			if singleBatch then
+				batch = singleBatch
+			elseif #hotPending > 0 then
 				batch, hotPending = claimQueue(hotPending, HOT_BATCH_MAX, HOT_MAX_CHARS)
 				isHot = true
-			elseif #pending > 0 and engine.activeBulk < MAX_BULK_REQUESTS then
-				batch, pending = claimQueue(pending, cfg.maxBatch, cfg.maxChars)
+			elseif #pending > 0 and engine.activeBulk < math.max(1, adaptive.limit - 1) then
+				batch, pending = claimQueue(pending, adaptive.batch, cfg.maxChars)
 			end
-			if #batch == 0 then
+			if not batch or #batch == 0 then
 				continue
 			end
 
@@ -1642,12 +2636,18 @@ local function createEngine(cfg, ui)
 			engine.stats.requests = engine.stats.requests + 1
 			refreshStatus()
 
-			local okCall, first, second = pcall(translateBatch, providers, cfg, batch)
+			local requestStartedAt = os.clock()
+			local okCall, first, second, third = pcall(translateBatch, providers, cfg, batch)
+			local elapsedMs = math.max(0, (os.clock() - requestStartedAt) * 1000)
+			engine.stats.totalMs = engine.stats.totalMs + elapsedMs
+			engine.stats.lastMs = elapsedMs
 			local map = nil
 			local err = nil
+			local bad = nil
 			if okCall then
 				map = first
 				err = second
+				bad = third
 			else
 				err = tostring(first)
 			end
@@ -1662,17 +2662,80 @@ local function createEngine(cfg, ui)
 
 			if engine.running then
 				if type(map) == "table" then
+					local ordered = {}
 					for _, key in ipairs(batch) do
+						ordered[#ordered + 1] = key
+					end
+					table.sort(ordered, function(a, b)
+						return #a < #b
+					end)
+					for index, key in ipairs(ordered) do
 						inflightKeys[key] = nil
 						hotSet[key] = nil
-						if cache[key] == nil then
-							engine.stats.translated = engine.stats.translated + 1
+						local translatedValue = map[key]
+						if type(translatedValue) == "string" then
+							if getCached(key) == nil then
+								engine.stats.translated = engine.stats.translated + 1
+								engine.stats.aiKeys = engine.stats.aiKeys + 1
+							end
+							cache[key] = translatedValue
+							poolScope[key] = translatedValue
+							touchPoolKey(cacheNamespace, key)
+							freshUntil[key] = os.clock() + 5
+							keyText[key] = nil
+							singleOnly[key] = nil
+							invalidRetries[key] = nil
+						elseif bad and bad[key] then
+							local attempts = invalidRetries[key] or 0
+							if attempts < 2 then
+								invalidRetries[key] = attempts + 1
+								engine.stats.invalidRetries = engine.stats.invalidRetries + 1
+								if getCached(key) == nil and not pendingSet[key] and not inflightKeys[key] then
+									singleOnly[key] = true
+									pendingSet[key] = true
+									singlePending[#singlePending + 1] = key
+								end
+							else
+								cache[key] = key
+								singleOnly[key] = nil
+								invalidRetries[key] = nil
+								keyText[key] = nil
+							end
+						else
+							cache[key] = key
 						end
-						cache[key] = map[key] or key
+						if index % 4 == 0 then
+							engine.wakeScan = true
+							task.wait()
+						end
+					end
+					local nowClock = os.clock()
+					for freshKey, freshExpire in pairs(freshUntil) do
+						if nowClock > freshExpire then
+							freshUntil[freshKey] = nil
+						end
 					end
 					engine.failCount = 0
 					engine.nextTryAt = 0
 					engine.lastError = nil
+					if cfg.adaptive ~= false then
+						if elapsedMs > 10000 then
+							adaptive.batch = math.max(1, math.floor(adaptive.batch * 0.7))
+							adaptive.limit = math.max(1, adaptive.limit - 1)
+							adaptive.streak = 0
+						elseif elapsedMs < 2500 then
+							adaptive.streak = adaptive.streak + 1
+							if adaptive.streak >= 3 then
+								adaptive.batch = math.min(cfg.maxBatch, adaptive.batch + 2)
+								if adaptive.limit < MAX_CONCURRENT_REQUESTS then
+									adaptive.limit = adaptive.limit + 1
+								end
+								adaptive.streak = 0
+							end
+						else
+							adaptive.streak = 0
+						end
+					end
 					applyHotTargets(batch)
 					engine.wakeScan = true
 					scheduleCacheSave()
@@ -1680,7 +2743,13 @@ local function createEngine(cfg, ui)
 					requeueBatch(batch, isHot)
 					engine.failCount = engine.failCount + 1
 					engine.stats.errors = engine.stats.errors + 1
+					if cfg.adaptive ~= false then
+						adaptive.limit = math.max(1, math.floor(adaptive.limit / 2))
+						adaptive.batch = math.max(1, math.floor(adaptive.batch / 2))
+						adaptive.streak = 0
+					end
 					local waitSeconds = math.min(60, 3 * (2 ^ math.min(engine.failCount - 1, 5)))
+					waitSeconds = waitSeconds + math.random() * math.min(2, waitSeconds * 0.25)
 					engine.nextTryAt = os.clock() + waitSeconds
 					reportError(err or "AI 请求失败")
 				end
@@ -1715,6 +2784,7 @@ local function createEngine(cfg, ui)
 		if restore then
 			restoreTexts()
 		end
+		releaseAllFx()
 		for _, connection in ipairs(connections) do
 			pcall(function()
 				connection:Disconnect()
@@ -1746,8 +2816,22 @@ local function createEngine(cfg, ui)
 		hotSet = {}
 		hotTargets = {}
 		inflightKeys = {}
+		singlePending = {}
+		singleOnly = {}
+		invalidRetries = {}
+		freshUntil = {}
+		keyText = {}
 		saveCacheNow()
-		ui.setStatus("已停止。", false)
+		engine.statusText = "已停止"
+		engine.previewText = "未启动"
+		engine.statsText = "未启动"
+		ui.setStatus("已停止", false)
+		if ui.setPreview then
+			ui.setPreview("未启动")
+		end
+		if ui.setStats then
+			ui.setStats("未启动")
+		end
 	end
 
 	engine.stop = stop
@@ -1765,7 +2849,7 @@ local function createEngine(cfg, ui)
 		return engine.paused
 	end
 
-	ui.setStatus("正在扫描界面…", false)
+	ui.setStatus("正在扫描界面", false)
 	task.spawn(scanLoop)
 	for _ = 1, MAX_CONCURRENT_REQUESTS do
 		task.spawn(workerLoop)
@@ -1815,10 +2899,10 @@ local function autoBool(key, default)
 end
 
 local Colors = {
-	Accent = Color3.fromHex("#3EA6FF"),
-	Green = Color3.fromHex("#10C550"),
-	Red = Color3.fromHex("#EF4F1D"),
-	Yellow = Color3.fromHex("#ECA201"),
+	Accent = Color3.fromHex("#3B82F6"),
+	Neutral = Color3.fromHex("#2A2D33"),
+	Danger = Color3.fromHex("#A94442"),
+	Muted = Color3.fromHex("#8B929C"),
 }
 
 -- WindUI 的 Window:Destroy() 不会清空内部的 Window 字段，复用同一个库
@@ -1835,22 +2919,22 @@ local windOk, windLib = pcall(function()
 	return loadstring(game:HttpGet("https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"))()
 end)
 if not windOk or type(windLib) ~= "table" then
-	warn("[AI 翻译] WindUI 加载失败：" .. tostring(windLib))
+	warn("[界面翻译] WindUI 加载失败：" .. tostring(windLib))
 	return "WindUI load failed"
 end
 local WindUI = windLib
 
 local Window = WindUI:CreateWindow({
-	Title = "AI 界面翻译",
+	Title = "界面翻译",
 	Icon = "bird",
 	Folder = "AITranslator",
-	Size = UDim2.fromOffset(560, 440),
+	Size = UDim2.fromOffset(560, 464),
 	Theme = "Dark",
 	Transparent = true,
 	SideBarWidth = 110,
 	HideSearchBar = true,
 	OpenButton = {
-		Title = "AI翻译",
+		Title = "翻译",
 		Enabled = true,
 		Draggable = true,
 		Scale = 0.6,
@@ -1858,15 +2942,14 @@ local Window = WindUI:CreateWindow({
 	},
 })
 if not Window then
-	warn("[AI 翻译] WindUI 窗口创建失败（可能已有其他 WindUI 窗口）。")
+	warn("[界面翻译] WindUI 窗口创建失败（可能已有其他 WindUI 窗口）。")
 	return "WindUI window failed"
 end
 
 Window:Tag({
-	Title = "AI",
+	Title = "翻译",
 	Icon = "check",
 	Color = Color3.fromHex("#1c1c1c"),
-	Border = true,
 })
 
 local CONFIG_FOLDER = "ai_ui_translator_config"
@@ -1886,6 +2969,8 @@ end
 
 local cfg = {
 	apiKey = "",
+	provider = "openai",
+	baiduAppId = "",
 	target = "简体中文",
 	customTarget = "",
 	endpoint = "https://api.deepseek.com/chat/completions",
@@ -1898,8 +2983,14 @@ local cfg = {
 	pollInterval = 0.3,
 	maxBatch = 32,
 	maxChars = 4000,
+	concurrency = 3,
 	debug = false,
 	prefetchHidden = false,
+	translationFx = true,
+	fxMode = "shimmer",
+	translationFlash = true,
+	adaptive = true,
+	glossaryText = "",
 	autoStart = true,
 }
 
@@ -1944,19 +3035,47 @@ if savedConfig then
 	if savedConfig.maxChars ~= nil then
 		cfg.maxChars = clampNumber(savedConfig.maxChars, 4000, 400, 12000)
 	end
+	if savedConfig.concurrency ~= nil then
+		cfg.concurrency = clampNumber(savedConfig.concurrency, 3, 1, 8)
+	end
 	if type(savedConfig.debug) == "boolean" then
 		cfg.debug = savedConfig.debug
 	end
 	if type(savedConfig.prefetchHidden) == "boolean" then
 		cfg.prefetchHidden = savedConfig.prefetchHidden
 	end
+	if type(savedConfig.translationFx) == "boolean" then
+		cfg.translationFx = savedConfig.translationFx
+	end
+	if type(savedConfig.translationFlash) == "boolean" then
+		cfg.translationFlash = savedConfig.translationFlash
+	end
 	if type(savedConfig.autoStart) == "boolean" then
 		cfg.autoStart = savedConfig.autoStart
+	end
+	if type(savedConfig.provider) == "string" and (savedConfig.provider == "openai" or savedConfig.provider == "baidu" or savedConfig.provider == "baidu_llm") then
+		cfg.provider = savedConfig.provider
+	end
+	if type(savedConfig.baiduAppId) == "string" then
+		cfg.baiduAppId = savedConfig.baiduAppId
+	end
+	if type(savedConfig.glossaryText) == "string" then
+		cfg.glossaryText = savedConfig.glossaryText
+	end
+	if type(savedConfig.adaptive) == "boolean" then
+		cfg.adaptive = savedConfig.adaptive
+	end
+	if type(savedConfig.fxMode) == "string" and (savedConfig.fxMode == "shimmer" or savedConfig.fxMode == "glass" or savedConfig.fxMode == "off") then
+		cfg.fxMode = savedConfig.fxMode
+	elseif savedConfig.translationFx == false then
+		cfg.fxMode = "off"
 	end
 end
 
 -- 执行前传入的 __AIUITranslatorConfig 优先级高于已保存配置
 cfg.apiKey = autoString("apiKey", cfg.apiKey)
+cfg.provider = autoString("provider", cfg.provider)
+cfg.baiduAppId = autoString("baiduAppId", cfg.baiduAppId)
 cfg.target = autoString("target", cfg.target)
 cfg.customTarget = autoString("customTarget", cfg.customTarget)
 cfg.endpoint = autoString("endpoint", cfg.endpoint)
@@ -1969,8 +3088,19 @@ cfg.onlyVisible = autoBool("onlyVisible", cfg.onlyVisible)
 cfg.pollInterval = autoNumber("pollInterval", cfg.pollInterval, 0.2, 5)
 cfg.maxBatch = autoNumber("maxBatch", cfg.maxBatch, 1, 60)
 cfg.maxChars = autoNumber("maxChars", cfg.maxChars, 400, 12000)
+cfg.concurrency = autoNumber("concurrency", cfg.concurrency, 1, 8)
 cfg.debug = autoBool("debug", cfg.debug)
 cfg.prefetchHidden = autoBool("prefetchHidden", cfg.prefetchHidden)
+cfg.translationFx = autoBool("translationFx", cfg.translationFx)
+cfg.fxMode = autoString("fxMode", cfg.fxMode)
+if cfg.fxMode ~= "shimmer" and cfg.fxMode ~= "glass" and cfg.fxMode ~= "off" then
+	cfg.fxMode = cfg.translationFx == false and "off" or "shimmer"
+elseif AUTO and AUTO.translationFx == false and cfg.fxMode == "shimmer" then
+	cfg.fxMode = "off"
+end
+cfg.translationFlash = autoBool("translationFlash", cfg.translationFlash)
+cfg.adaptive = autoBool("adaptive", cfg.adaptive)
+cfg.glossaryText = autoString("glossaryText", cfg.glossaryText)
 cfg.autoStart = autoBool("autoStart", cfg.autoStart)
 if AUTO and type(AUTO.onlyGuiNames) == "table" then
 	local parts = {}
@@ -1988,25 +3118,36 @@ local targetDropdown = nil
 local customTargetInput = nil
 local endpointInput = nil
 local modelInput = nil
+local providerDropdown = nil
+local baiduAppIdInput = nil
+local glossaryInput = nil
 local scopeInput = nil
 local autoStartToggle = nil
 local prefetchToggle = nil
+local fxModeDropdown = nil
+local adaptiveToggle = nil
+local flashToggle = nil
 local worldGuiToggle = nil
 local otherScriptsToggle = nil
 local coreGuiToggle = nil
+local concurrencyInput = nil
 
 local currentEngine = nil
 local enabledToggle = nil
 local statusControl = nil
+local statsControl = nil
+local previewControl = nil
 local applyingToggle = false
 local lastStatusText = ""
+local lastStatsText = ""
+local lastPreviewText = ""
 local lastErrorNotifyAt = 0
 local shutdown
 
 local function notify(title, content, icon, duration)
 	pcall(function()
 		WindUI:Notify({
-			Title = title or "AI 翻译",
+			Title = title or "界面翻译",
 			Content = tostring(content or ""),
 			Icon = icon or "info",
 			Duration = duration or 3,
@@ -2031,7 +3172,37 @@ local function setStatus(message, isError)
 		local now = os.clock()
 		if now - lastErrorNotifyAt > 6 then
 			lastErrorNotifyAt = now
-			notify("AI 翻译", message:sub(1, 160), "alert-circle", 4)
+			notify("界面翻译", message:sub(1, 160), "alert-circle", 4)
+		end
+	end
+end
+
+local function setPreview(message)
+	message = tostring(message or ""):gsub("[\r\n]+", " | ")
+	if #message > 240 then
+		message = message:sub(1, 237) .. "..."
+	end
+	if message ~= lastPreviewText then
+		lastPreviewText = message
+		if previewControl then
+			pcall(function()
+				previewControl:Set(message)
+			end)
+		end
+	end
+end
+
+local function setStats(message)
+	message = tostring(message or ""):gsub("[\r\n]+", " | ")
+	if #message > 240 then
+		message = message:sub(1, 237) .. "..."
+	end
+	if message ~= lastStatsText then
+		lastStatsText = message
+		if statsControl then
+			pcall(function()
+				statsControl:Set(message)
+			end)
 		end
 	end
 end
@@ -2058,18 +3229,62 @@ local function readControlString(control, fallback)
 	return fallback
 end
 
+local function providerFromLabel(label)
+	if label == "百度通用翻译" then
+		return "baidu"
+	elseif label == "百度大模型翻译" then
+		return "baidu_llm"
+	end
+	return "openai"
+end
+
+local function providerLabel(provider)
+	if provider == "baidu" then
+		return "百度通用翻译"
+	elseif provider == "baidu_llm" then
+		return "百度大模型翻译"
+	end
+	return "OpenAI 兼容"
+end
+
+local function fxModeFromLabel(label)
+	if label == "液态玻璃" then
+		return "glass"
+	elseif label == "关闭" then
+		return "off"
+	end
+	return "shimmer"
+end
+
+local function fxModeLabel(mode)
+	if mode == "glass" then
+		return "液态玻璃"
+	elseif mode == "off" then
+		return "关闭"
+	end
+	return "扫光"
+end
+
 local function syncConfigFromControls()
 	cfg.apiKey = readControlString(apiKeyInput, cfg.apiKey)
+	cfg.provider = providerFromLabel(readControlString(providerDropdown, providerLabel(cfg.provider)))
+	cfg.baiduAppId = readControlString(baiduAppIdInput, cfg.baiduAppId)
 	cfg.target = readControlString(targetDropdown, cfg.target)
 	cfg.customTarget = readControlString(customTargetInput, cfg.customTarget)
 	cfg.endpoint = readControlString(endpointInput, cfg.endpoint)
 	cfg.model = readControlString(modelInput, cfg.model)
+	cfg.glossaryText = readControlString(glossaryInput, cfg.glossaryText)
 	cfg.onlyGuiNamesText = readControlString(scopeInput, cfg.onlyGuiNamesText)
 	cfg.autoStart = readControlBool(autoStartToggle, cfg.autoStart)
 	cfg.prefetchHidden = readControlBool(prefetchToggle, cfg.prefetchHidden)
+	cfg.fxMode = fxModeFromLabel(readControlString(fxModeDropdown, fxModeLabel(cfg.fxMode)))
+	cfg.translationFx = cfg.fxMode ~= "off"
+	cfg.translationFlash = readControlBool(flashToggle, cfg.translationFlash)
+	cfg.adaptive = readControlBool(adaptiveToggle, cfg.adaptive)
 	cfg.includeOtherScripts = readControlBool(otherScriptsToggle, cfg.includeOtherScripts)
 	cfg.includeCoreGui = readControlBool(coreGuiToggle, cfg.includeCoreGui)
 	cfg.includeWorldGui = readControlBool(worldGuiToggle, cfg.includeWorldGui)
+	cfg.concurrency = clampNumber(tonumber(readControlString(concurrencyInput, tostring(cfg.concurrency))), cfg.concurrency, 1, 8)
 end
 
 local function effectiveTarget()
@@ -2088,11 +3303,15 @@ local function saveConfig()
 	syncConfigFromControls()
 	ensureFolder(CONFIG_FOLDER)
 	local data = {
+		configVersion = 2,
 		apiKey = trim(cfg.apiKey),
+		provider = cfg.provider,
+		baiduAppId = trim(cfg.baiduAppId),
 		target = trim(cfg.target),
 		customTarget = trim(cfg.customTarget),
 		endpoint = trim(cfg.endpoint),
 		model = trim(cfg.model),
+		glossaryText = cfg.glossaryText,
 		onlyGuiNamesText = cfg.onlyGuiNamesText,
 		includeCoreGui = cfg.includeCoreGui == true,
 		includeOtherScripts = cfg.includeOtherScripts ~= false,
@@ -2101,8 +3320,13 @@ local function saveConfig()
 		pollInterval = cfg.pollInterval,
 		maxBatch = cfg.maxBatch,
 		maxChars = cfg.maxChars,
+		concurrency = math.floor(cfg.concurrency),
 		debug = cfg.debug == true,
 		prefetchHidden = cfg.prefetchHidden == true,
+		translationFx = cfg.translationFx ~= false,
+		fxMode = cfg.fxMode,
+		translationFlash = cfg.translationFlash ~= false,
+		adaptive = cfg.adaptive ~= false,
 		autoStart = cfg.autoStart ~= false,
 	}
 	local encoded = encodeServerSnapshot(data)
@@ -2116,7 +3340,7 @@ local function saveConfig()
 		notify("保存失败", "无法写入 " .. CONFIG_FILE, "alert-circle", 4)
 		return false
 	end
-	notify("配置已保存", "API Key、翻译语言等已写入 " .. CONFIG_FILE, "check", 3)
+	notify("配置已保存", "已写入 " .. CONFIG_FILE, "check", 3)
 	return true
 end
 
@@ -2145,13 +3369,32 @@ local function buildConfig()
 	if model == "" then
 		model = "deepseek-chat"
 	end
+	local provider = cfg.provider
+	if provider ~= "baidu" and provider ~= "baidu_llm" then
+		provider = "openai"
+	end
+	local fxMode = cfg.fxMode
+	if fxMode ~= "glass" and fxMode ~= "off" then
+		fxMode = "shimmer"
+	end
+	local endpoint = trim(cfg.endpoint)
+	if provider == "openai" then
+		endpoint = normalizeEndpoint(endpoint)
+	elseif endpoint == "" then
+		endpoint = providerDefaults(provider)
+	end
 	return {
 		apiKey = trim(cfg.apiKey),
+		provider = provider,
+		baiduAppId = trim(cfg.baiduAppId),
 		target = target,
-		endpoint = normalizeEndpoint(cfg.endpoint),
+		endpoint = endpoint,
 		model = model,
+		glossaryText = cfg.glossaryText,
+		glossary = parseGlossary(cfg.glossaryText),
 		maxBatch = cfg.maxBatch,
 		maxChars = cfg.maxChars,
+		concurrency = math.floor(clampNumber(cfg.concurrency, 3, 1, 8)),
 		pollInterval = cfg.pollInterval,
 		includeCoreGui = cfg.includeCoreGui == true,
 		includeOtherScripts = cfg.includeOtherScripts ~= false,
@@ -2160,33 +3403,41 @@ local function buildConfig()
 		onlyGuiNames = readOnlyGuiNames(),
 		debug = cfg.debug == true,
 		prefetchHidden = cfg.prefetchHidden == true,
+		fxMode = fxMode,
+		translationFx = fxMode ~= "off",
+		translationFlash = cfg.translationFlash ~= false,
+		adaptive = cfg.adaptive ~= false,
 	}
 end
 
 local function startEngine(showSuccess)
 	local config = buildConfig()
-	if config.apiKey == "" then
-		setStatus("请先填写 API Key", true)
-		notify("AI 翻译", "请先填写 API Key", "alert-circle", 3)
-		return false
-	end
 	if not config.endpoint or not config.endpoint:match("^https?://") then
 		setStatus("接口地址需要以 http:// 或 https:// 开头", true)
-		notify("AI 翻译", "接口地址格式错误", "alert-circle", 3)
+		notify("无法启动", "接口地址需以 http:// 或 https:// 开头", "alert-circle", 3)
 		return false
+	end
+	if config.provider ~= "openai" then
+		if trim(config.baiduAppId) == "" or trim(config.apiKey) == "" then
+			setStatus("百度翻译需要 APP ID 与密钥/API Key", true)
+			notify("无法启动", "请填写百度 APP ID 和密钥/API Key", "alert-circle", 3)
+			return false
+		end
 	end
 
 	stopEngine(true)
 	local engine = createEngine(config, {
 		gui = WindUI.ScreenGui,
 		setStatus = setStatus,
+		setPreview = setPreview,
+		setStats = setStats,
 	})
 	if not engine then
 		return false
 	end
 	currentEngine = engine
 	if showSuccess then
-		notify("AI 翻译", "已启用，目标语言：" .. config.target, "check", 2.5)
+		notify("翻译已启动", "目标语言：" .. config.target, "check", 2.5)
 	end
 	return true
 end
@@ -2218,17 +3469,14 @@ end
 local TranslateTab = Window:Tab({
 	Title = "翻译",
 	Icon = "square",
-	IconColor = Colors.Accent,
-	Border = true,
 })
 TranslateTab:Section({ Title = "运行" })
 
 enabledToggle = TranslateTab:Toggle({
-	Title = "启用 AI 翻译",
-	Desc = "关闭会停止并还原本脚本改过的文字",
+	Title = "启用翻译",
+	Desc = "关闭时停止并还原已改文字",
 	Value = false,
-	Icon = "solar:check-square-bold",
-	IconColor = Colors.Green,
+	Icon = "check",
 	Callback = function(v)
 		if applyingToggle then
 			return
@@ -2248,9 +3496,21 @@ enabledToggle = TranslateTab:Toggle({
 	end,
 })
 
+TranslateTab:Button({
+	Title = "停止并还原文字",
+	Icon = "shredder",
+	Justify = "Center",
+	Color = Colors.Danger,
+	Callback = function()
+		stopFromUI()
+	end,
+})
+
+TranslateTab:Section({ Title = "扫描范围" })
+
 otherScriptsToggle = TranslateTab:Toggle({
-	Title = "翻译其他脚本界面",
-	Desc = "扫描 gethui() 里其他脚本的面板（VapeV4 UI 现在由本脚本替代）",
+	Title = "其他脚本界面",
+	Desc = "扫描 gethui 中的脚本面板",
 	Value = cfg.includeOtherScripts,
 	Callback = function(v)
 		cfg.includeOtherScripts = v == true
@@ -2258,8 +3518,8 @@ otherScriptsToggle = TranslateTab:Toggle({
 })
 
 coreGuiToggle = TranslateTab:Toggle({
-	Title = "翻译 CoreGui",
-	Desc = "连 Roblox 系统界面/聊天一起翻；默认开，同时保留其他脚本界面扫描",
+	Title = "CoreGui",
+	Desc = "包含 Roblox 系统界面与聊天",
 	Value = cfg.includeCoreGui,
 	Callback = function(v)
 		cfg.includeCoreGui = v == true
@@ -2267,8 +3527,8 @@ coreGuiToggle = TranslateTab:Toggle({
 })
 
 worldGuiToggle = TranslateTab:Toggle({
-	Title = "翻译场景文字",
-	Desc = "扫描 Workspace 里的 SurfaceGui / BillboardGui（招牌、NPC 名字、提示）",
+	Title = "场景文字",
+	Desc = "SurfaceGui 与 BillboardGui 上的文字",
 	Value = cfg.includeWorldGui,
 	Callback = function(v)
 		cfg.includeWorldGui = v == true
@@ -2276,8 +3536,8 @@ worldGuiToggle = TranslateTab:Toggle({
 })
 
 scopeInput = TranslateTab:Input({
-	Title = "仅扫描界面",
-	Placeholder = "留空=全部；如 MainGui,HUD",
+	Title = "仅扫描这些界面",
+	Placeholder = "留空扫描全部；例如 MainGui, HUD",
 	Value = cfg.onlyGuiNamesText,
 	Type = "Text",
 	Callback = function(v)
@@ -2285,47 +3545,77 @@ scopeInput = TranslateTab:Input({
 	end,
 })
 
-autoStartToggle = TranslateTab:Toggle({
-	Title = "载入配置后自动开始翻译",
-	Desc = "保存配置时记住；有 API Key 时下次执行自动启动",
-	Value = cfg.autoStart,
+TranslateTab:Section({ Title = "动效" })
+
+fxModeDropdown = TranslateTab:Dropdown({
+	Title = "加载动效",
+	Desc = "等待译文时的覆盖效果",
+	Values = { "扫光", "液态玻璃", "关闭" },
+	Value = fxModeLabel(cfg.fxMode),
+	Multi = false,
 	Callback = function(v)
-		cfg.autoStart = v == true
+		cfg.fxMode = fxModeFromLabel(tostring(v or "扫光"))
+		cfg.translationFx = cfg.fxMode ~= "off"
+	end,
+})
+
+flashToggle = TranslateTab:Toggle({
+	Title = "完成白闪",
+	Desc = "新译文写入后短暂白闪",
+	Value = cfg.translationFlash ~= false,
+	Callback = function(v)
+		cfg.translationFlash = v == true
+	end,
+})
+
+TranslateTab:Section({ Title = "性能" })
+
+concurrencyInput = TranslateTab:Input({
+	Title = "并发请求",
+	Desc = "总并发上限，1–8；普通批量最多 N-1 路",
+	Placeholder = "3",
+	Value = tostring(math.floor(cfg.concurrency)),
+	Type = "Text",
+	Callback = function(v)
+		cfg.concurrency = clampNumber(tonumber(v), cfg.concurrency, 1, 8)
+	end,
+})
+
+adaptiveToggle = TranslateTab:Toggle({
+	Title = "自适应调度",
+	Desc = "根据请求耗时自动调整并发与批量",
+	Value = cfg.adaptive ~= false,
+	Callback = function(v)
+		cfg.adaptive = v == true
 	end,
 })
 
 prefetchToggle = TranslateTab:Toggle({
-	Title = "空闲时预翻译隐藏界面",
-	Desc = "提前翻译已启用界面里的隐藏文字；会额外消耗额度",
+	Title = "预翻译隐藏界面",
+	Desc = "空闲时翻译已启用界面的隐藏文字，会增加请求量",
 	Value = cfg.prefetchHidden,
 	Callback = function(v)
 		cfg.prefetchHidden = v == true
 	end,
 })
 
-TranslateTab:Button({
-	Title = "应用配置并开始",
-	Icon = "refresh-cw",
-	Justify = "Center",
-	Color = Colors.Accent,
-	Callback = function()
-		applyAndStart()
-	end,
-})
-
-TranslateTab:Button({
-	Title = "停止并还原文字",
-	Icon = "shredder",
-	Justify = "Center",
-	Color = Colors.Red,
-	Callback = function()
-		stopFromUI()
-	end,
-})
-
 TranslateTab:Section({ Title = "状态" })
+previewControl = TranslateTab:Input({
+	Title = "正在翻译",
+	Placeholder = "空闲",
+	Value = "空闲",
+	Type = "Text",
+	Callback = function() end,
+})
+statsControl = TranslateTab:Input({
+	Title = "翻译统计",
+	Placeholder = "—",
+	Value = "—",
+	Type = "Text",
+	Callback = function() end,
+})
 statusControl = TranslateTab:Input({
-	Title = "运行状态（自动）",
+	Title = "运行状态",
 	Placeholder = "未启动",
 	Value = "未启动",
 	Type = "Text",
@@ -2335,14 +3625,49 @@ statusControl = TranslateTab:Input({
 local ApiTab = Window:Tab({
 	Title = "接口",
 	Icon = "settings",
-	IconColor = Colors.Yellow,
-	Border = true,
 })
-ApiTab:Section({ Title = "AI 服务（OpenAI 兼容）" })
+ApiTab:Section({ Title = "服务" })
+
+providerDropdown = ApiTab:Dropdown({
+	Title = "服务类型",
+	Desc = "OpenAI 兼容接口，或百度翻译",
+	Values = { "OpenAI 兼容", "百度通用翻译", "百度大模型翻译" },
+	Value = providerLabel(cfg.provider),
+	Multi = false,
+	Callback = function(v)
+		local provider = providerFromLabel(tostring(v or "OpenAI 兼容"))
+		cfg.provider = provider
+		local known = {
+			[providerDefaults("openai")] = true,
+			[providerDefaults("baidu")] = true,
+			[providerDefaults("baidu_llm")] = true,
+		}
+		local current = trim(cfg.endpoint)
+		if current == "" or known[current] then
+			cfg.endpoint = providerDefaults(provider)
+			if endpointInput then
+				pcall(function()
+					endpointInput:Set(cfg.endpoint)
+				end)
+			end
+		end
+	end,
+})
+
+baiduAppIdInput = ApiTab:Input({
+	Title = "百度 APP ID",
+	Desc = "百度翻译开放平台 APPID，百度模式必填",
+	Placeholder = "数字 APPID",
+	Value = cfg.baiduAppId,
+	Type = "Text",
+	Callback = function(v)
+		cfg.baiduAppId = tostring(v or "")
+	end,
+})
 
 apiKeyInput = ApiTab:Input({
 	Title = "API Key",
-	Desc = "点“一键保存配置”后写入本地配置文件",
+	Desc = "OpenAI / 百度大模型填 API Key；百度通用填密钥；无鉴权可留空",
 	Placeholder = "sk-...",
 	Value = cfg.apiKey,
 	Type = "Text",
@@ -2350,6 +3675,51 @@ apiKeyInput = ApiTab:Input({
 		cfg.apiKey = tostring(v or "")
 	end,
 })
+
+endpointInput = ApiTab:Input({
+	Title = "接口地址",
+	Desc = "OpenAI 兼容接口，支持 Base URL 或完整地址",
+	Placeholder = "https://.../chat/completions",
+	Value = cfg.endpoint,
+	Type = "Text",
+	Callback = function(v)
+		cfg.endpoint = tostring(v or "")
+	end,
+})
+
+modelInput = ApiTab:Input({
+	Title = "模型",
+	Placeholder = "deepseek-chat",
+	Value = cfg.model,
+	Type = "Text",
+	Callback = function(v)
+		cfg.model = tostring(v or "")
+	end,
+})
+
+ApiTab:Button({
+	Title = "填入 Hy-MT3 本地预设",
+	Icon = "server",
+	Justify = "Center",
+	Color = Colors.Neutral,
+	Callback = function()
+		cfg.endpoint = "http://127.0.0.1:8088/v1/chat/completions"
+		cfg.model = "Hy-MT3-1.8B"
+		if endpointInput then
+			pcall(function()
+				endpointInput:Set(cfg.endpoint)
+			end)
+		end
+		if modelInput then
+			pcall(function()
+				modelInput:Set(cfg.model)
+			end)
+		end
+		notify("已填入预设", "接口 127.0.0.1:8088，模型 Hy-MT3-1.8B", "check", 3)
+	end,
+})
+
+ApiTab:Section({ Title = "语言" })
 
 local languageValues = {
 	"简体中文",
@@ -2385,7 +3755,7 @@ end
 
 targetDropdown = ApiTab:Dropdown({
 	Title = "翻译语言",
-	Desc = "选择要翻译成的语言",
+	Desc = "目标语言",
 	Values = languageValues,
 	Value = initialLanguage,
 	Multi = false,
@@ -2395,9 +3765,9 @@ targetDropdown = ApiTab:Dropdown({
 })
 
 customTargetInput = ApiTab:Input({
-	Title = "自定义语言（可选）",
-	Desc = "非空时优先于上面的下拉选择",
-	Placeholder = "留空则用下拉；如 简体中文 / English",
+	Title = "自定义语言",
+	Desc = "填写后优先于下拉选项",
+	Placeholder = "例如 English",
 	Value = cfg.customTarget,
 	Type = "Text",
 	Callback = function(v)
@@ -2405,38 +3775,40 @@ customTargetInput = ApiTab:Input({
 	end,
 })
 
-endpointInput = ApiTab:Input({
-	Title = "接口地址",
-	Placeholder = "Base URL（…/v1）或完整 …/chat/completions",
-	Value = cfg.endpoint,
+glossaryInput = ApiTab:Input({
+	Title = "术语表",
+	Desc = "源=译名，用分号分隔；例如 Health=生命值; Mana=法力",
+	Placeholder = "Health=生命值; Mana=法力",
+	Value = cfg.glossaryText,
 	Type = "Text",
 	Callback = function(v)
-		cfg.endpoint = tostring(v or "")
+		cfg.glossaryText = tostring(v or "")
 	end,
 })
 
-modelInput = ApiTab:Input({
-	Title = "模型",
-	Placeholder = "deepseek-chat",
-	Value = cfg.model,
-	Type = "Text",
+ApiTab:Section({ Title = "配置" })
+
+autoStartToggle = ApiTab:Toggle({
+	Title = "载入配置后自动开始",
+	Desc = "有 API Key 或本地无鉴权接口时生效",
+	Value = cfg.autoStart,
 	Callback = function(v)
-		cfg.model = tostring(v or "")
+		cfg.autoStart = v == true
 	end,
 })
 
 ApiTab:Button({
-	Title = "一键保存配置（含 API Key）",
+	Title = "保存配置",
 	Icon = "check",
 	Justify = "Center",
-	Color = Colors.Green,
+	Color = Colors.Neutral,
 	Callback = function()
 		saveConfig()
 	end,
 })
 
 ApiTab:Button({
-	Title = "应用配置并开始",
+	Title = "应用并开始",
 	Icon = "refresh-cw",
 	Justify = "Center",
 	Color = Colors.Accent,
@@ -2448,20 +3820,48 @@ ApiTab:Button({
 local InfoTab = Window:Tab({
 	Title = "说明",
 	Icon = "info",
-	IconColor = Colors.Red,
-	Border = true,
 })
 InfoTab:Paragraph({
-	Title = "AI 界面翻译",
-	Desc = "默认扫描 PlayerGui、CoreGui、gethui 其他脚本界面，以及 Workspace 里的 SurfaceGui / BillboardGui（也支持 ViewportFrame 内的模型文字）；这些范围都能在翻译页开关。\n缓存按服务器分开：ai_ui_translator_cache/<PlaceId>/<JobId>.json，支持 zstd 压缩。\n可见文本变化会立即套用缓存；缓存里没有的新句子才等 AI 返回。短时提示走热队列优先请求；颜色/数字/<br> 占位符让同一句不同颜色也共享缓存；BuilderIcons 等图标字体和被标记为图标的文本不会被翻译；界面 Enabled 变化即时唤醒；可选空闲预翻译隐藏界面（默认关）。\n只支持 TextLabel / TextButton / TextBox 占位文字，图片或自绘界面抓不到。\n接口页可下拉选择目标语言；点“一键保存配置”会把 API Key、语言和开关写入 ai_ui_translator_config/config.json（zstd 压缩本地保存）。",
-	Image = "solar:info-circle-bold",
+	Title = "使用",
+	Desc = "填好接口与目标语言，打开“启用翻译”或点“应用并开始”。\n文本首次出现时请求译文，之后直接使用缓存。",
+	Image = "info",
+	TextSize = 14,
+})
+InfoTab:Paragraph({
+	Title = "扫描范围",
+	Desc = "默认扫描 PlayerGui、CoreGui、gethui 中的脚本界面，以及 Workspace 中的场景文字；可在“翻译”页关闭。\n只识别 TextLabel、TextButton 和 TextBox 占位文字。",
+	Image = "info",
+	TextSize = 14,
+})
+InfoTab:Paragraph({
+	Title = "缓存",
+	Desc = "服务器缓存按 PlaceId 与 JobId 分开保存；通用缓存池位于 ai_ui_translator_cache/pool.json，跨服、跨游戏复用。\n缓存按模型、提示词版本与目标语言分开，切换模型不会误用旧译文；占位符、颜色码、数字、时间、百分比、URL、@用户名与 <br> 都会被保留。",
+	Image = "info",
+	TextSize = 14,
+})
+InfoTab:Paragraph({
+	Title = "接口",
+	Desc = "支持 OpenAI 兼容接口、百度通用翻译、百度大模型翻译。\n本地 Hy-MT3 需先启动 /root/llama-cpp/start-hy-mt3.sh，再点“填入 Hy-MT3 本地预设”；百度模式需填 APP ID 与密钥/API Key。",
+	Image = "info",
+	TextSize = 14,
+})
+InfoTab:Paragraph({
+	Title = "动效",
+	Desc = "等待译文时可切换“扫光”或“液态玻璃”两种覆盖效果；译文写入后播放一次白闪。",
+	Image = "info",
+	TextSize = 14,
+})
+InfoTab:Paragraph({
+	Title = "配置",
+	Desc = "配置保存在 ai_ui_translator_config/config.json；API Key 也在其中，请勿外传该文件。",
+	Image = "info",
 	TextSize = 14,
 })
 InfoTab:Button({
 	Title = "关闭窗口",
 	Icon = "shredder",
 	Justify = "Center",
-	Color = Colors.Red,
+	Color = Colors.Danger,
 	Callback = function()
 		if shutdown then
 			shutdown()
