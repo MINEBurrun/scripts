@@ -24,7 +24,6 @@ local VERSION = "2.1"
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 local TweenService = game:GetService("TweenService")
-local TextService = game:GetService("TextService")
 local localPlayer = Players.LocalPlayer
 
 local env = (getgenv and getgenv()) or _G
@@ -1636,54 +1635,6 @@ local function createEngine(cfg, ui)
 		return false
 	end
 
-	-- 按实际文字范围计算覆盖层，而不是整块 TextLabel（聊天栏/长条容器通常远大于文字）
-	local function getFxRect(inst)
-		local rect = nil
-		pcall(function()
-			local abs = inst.AbsoluteSize
-			local w, h = abs.X, abs.Y
-			if w <= 0 or h <= 0 then
-				return
-			end
-			local tw, th
-			if inst:IsA("TextLabel") or inst:IsA("TextButton") then
-				local okBounds, bounds = pcall(function()
-					return inst.TextBounds
-				end)
-				if okBounds and typeof(bounds) == "Vector2" and bounds.X > 0 and bounds.Y > 0 then
-					tw, th = bounds.X, bounds.Y
-				end
-			end
-			if not tw then
-				local text = inst:IsA("TextBox") and inst.PlaceholderText or inst.Text
-				local okSize, textSize = pcall(function()
-					return TextService:GetTextSize(tostring(text or ""), inst.TextSize, inst.Font, Vector2.new(100000, 100000))
-				end)
-				if okSize and typeof(textSize) == "Vector2" then
-					tw, th = textSize.X, textSize.Y
-				end
-			end
-			if not tw or tw <= 0 or th <= 0 then
-				tw, th = w, h
-			end
-			tw = math.min(tw, w)
-			th = math.min(th, h)
-			local x, y = 0, 0
-			if inst.TextXAlignment == Enum.TextXAlignment.Center then
-				x = (w - tw) / 2
-			elseif inst.TextXAlignment == Enum.TextXAlignment.Right then
-				x = w - tw
-			end
-			if inst.TextYAlignment == Enum.TextYAlignment.Center then
-				y = (h - th) / 2
-			elseif inst.TextYAlignment == Enum.TextYAlignment.Bottom then
-				y = h - th
-			end
-			rect = { x = x, y = y, w = tw, h = th }
-		end)
-		return rect
-	end
-
 	local function releaseFx(inst, fade)
 		if inst == nil then
 			return
@@ -1744,7 +1695,7 @@ local function createEngine(cfg, ui)
 
 	-- 翻译完成白闪：新译文写回时短暂盖一层白色并淡出
 	local function playFlash(inst)
-		if cfg.translationFlash == false or not engine.running or engine.paused or inst:IsA("TextBox") or isTextBoxFocused(inst) then
+		if cfg.translationFlash == false or not engine.running or engine.paused or isTextBoxFocused(inst) then
 			return
 		end
 		releaseFlash(inst)
@@ -1752,22 +1703,16 @@ local function createEngine(cfg, ui)
 		if not okFrame or not frame then
 			return
 		end
-		local rect = getFxRect(inst)
 		frame.Name = FLASH_NAME
-		if rect then
-			frame.Size = UDim2.new(0, rect.w + 6, 0, rect.h + 2)
-			frame.Position = UDim2.new(0, rect.x - 3, 0, rect.y - 1)
-		else
-			frame.Size = UDim2.new(1, 0, 1, 0)
-			frame.Position = UDim2.new(0, 0, 0, 0)
-		end
+		frame.Size = UDim2.new(1, 0, 1, 0)
+		frame.Position = UDim2.new(0, 0, 0, 0)
 		frame.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
-		frame.BackgroundTransparency = 0.62
+		frame.BackgroundTransparency = 0.4
 		frame.BorderSizePixel = 0
 		frame.Active = false
 		frame.ZIndex = math.max(1, math.floor(tonumber(inst.ZIndex) or 1)) + 2
 		local corner = Instance.new("UICorner")
-		corner.CornerRadius = UDim.new(0, rect and math.clamp(math.floor(rect.h * 0.3), 4, 10) or 4)
+		corner.CornerRadius = UDim.new(0, 4)
 		pcall(function()
 			corner.Parent = frame
 		end)
@@ -1780,14 +1725,14 @@ local function createEngine(cfg, ui)
 		end
 		flashByInst[inst] = frame
 		local okTween, tween = pcall(function()
-			return TweenService:Create(frame, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			return TweenService:Create(frame, TweenInfo.new(0.35, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
 				BackgroundTransparency = 1,
 			})
 		end)
 		if okTween and tween then
 			tween:Play()
 		end
-		task.delay(0.26, function()
+		task.delay(0.4, function()
 			if flashByInst[inst] == frame then
 				flashByInst[inst] = nil
 			end
@@ -1806,7 +1751,7 @@ local function createEngine(cfg, ui)
 
 	local function showFx(inst)
 		local mode = fxModeOf()
-		if mode == "off" or not engine.running or engine.paused or inst:IsA("TextBox") or isTextBoxFocused(inst) then
+		if mode == "off" or not engine.running or engine.paused or isTextBoxFocused(inst) then
 			return
 		end
 		if fxByInst[inst] then
@@ -1820,19 +1765,16 @@ local function createEngine(cfg, ui)
 		frame.BorderSizePixel = 0
 		frame.Active = false
 		frame.ZIndex = math.max(1, math.floor(tonumber(inst.ZIndex) or 1)) + 1
-		local rect = getFxRect(inst)
-		if rect then
-			frame.Size = UDim2.new(0, rect.w + 8, 0, rect.h + 4)
-			frame.Position = UDim2.new(0, rect.x - 4, 0, rect.y - 2)
-		else
-			frame.Size = UDim2.new(1, 0, 1, 0)
-			frame.Position = UDim2.new(0, 0, 0, 0)
-		end
 		local gradient = Instance.new("UIGradient")
 		local tweens = {}
 		if mode == "glass" then
-			local labelHeight = rect and rect.h or 22
+			local labelHeight = 22
+			pcall(function()
+				labelHeight = tonumber(inst.AbsoluteSize.Y) or labelHeight
+			end)
 			local radius = math.clamp(math.floor(labelHeight * 0.3), 6, 14)
+			frame.Size = UDim2.new(1, 10, 1, 6)
+			frame.Position = UDim2.new(0, -5, 0, -3)
 			frame.BackgroundColor3 = Color3.fromRGB(226, 241, 255)
 			frame.BackgroundTransparency = 0
 			frame.ClipsDescendants = true
@@ -1843,8 +1785,8 @@ local function createEngine(cfg, ui)
 			end)
 			local stroke = Instance.new("UIStroke")
 			stroke.Color = Color3.fromRGB(255, 255, 255)
-			stroke.Transparency = 0.38
-			stroke.Thickness = 1.3
+			stroke.Transparency = 0.28
+			stroke.Thickness = 1.5
 			pcall(function()
 				stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
 				stroke.Parent = frame
@@ -1864,7 +1806,7 @@ local function createEngine(cfg, ui)
 			end)
 			local rimStroke = Instance.new("UIStroke")
 			rimStroke.Color = Color3.fromRGB(255, 255, 255)
-			rimStroke.Transparency = 0.68
+			rimStroke.Transparency = 0.62
 			rimStroke.Thickness = 0.8
 			pcall(function()
 				rimStroke.Parent = rim
@@ -1878,11 +1820,11 @@ local function createEngine(cfg, ui)
 				ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 255, 255)),
 			})
 			gradient.Transparency = NumberSequence.new({
-				NumberSequenceKeypoint.new(0, 0.82),
-				NumberSequenceKeypoint.new(0.35, 0.95),
-				NumberSequenceKeypoint.new(0.5, 0.92),
-				NumberSequenceKeypoint.new(0.65, 0.95),
-				NumberSequenceKeypoint.new(1, 0.82),
+				NumberSequenceKeypoint.new(0, 0.76),
+				NumberSequenceKeypoint.new(0.35, 0.92),
+				NumberSequenceKeypoint.new(0.5, 0.86),
+				NumberSequenceKeypoint.new(0.65, 0.92),
+				NumberSequenceKeypoint.new(1, 0.76),
 			})
 			gradient.Rotation = 24
 			gradient.Offset = Vector2.new(-1, 0)
@@ -1898,7 +1840,7 @@ local function createEngine(cfg, ui)
 			sheen.Size = UDim2.new(0.32, 0, 1.8, 0)
 			sheen.Position = UDim2.new(-0.5, 0, -0.4, 0)
 			sheen.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
-			sheen.BackgroundTransparency = 0.84
+			sheen.BackgroundTransparency = 0.7
 			sheen.BorderSizePixel = 0
 			sheen.Rotation = -20
 			sheen.Active = false
@@ -1906,7 +1848,7 @@ local function createEngine(cfg, ui)
 			local sheenGradient = Instance.new("UIGradient")
 			sheenGradient.Transparency = NumberSequence.new({
 				NumberSequenceKeypoint.new(0, 1),
-				NumberSequenceKeypoint.new(0.5, 0.6),
+				NumberSequenceKeypoint.new(0.5, 0.45),
 				NumberSequenceKeypoint.new(1, 1),
 			})
 			pcall(function()
@@ -1941,9 +1883,11 @@ local function createEngine(cfg, ui)
 				tw:Play()
 				tweens[#tweens + 1] = tw
 			end
-			blob(8, UDim2.new(0.08, 0, 0.15, 0), UDim2.new(0.78, 0, 0.62, 0), 2.4, nil, 0.84)
-			blob(5, UDim2.new(0.78, 0, 0.62, 0), UDim2.new(0.18, 0, 0.25, 0), 2.9, Color3.fromRGB(196, 228, 255), 0.86)
+			blob(12, UDim2.new(0.08, 0, 0.15, 0), UDim2.new(0.78, 0, 0.62, 0), 2.4)
+			blob(7, UDim2.new(0.78, 0, 0.62, 0), UDim2.new(0.18, 0, 0.25, 0), 2.9, Color3.fromRGB(196, 228, 255), 0.8)
 		else
+			frame.Size = UDim2.new(1, 0, 1, 0)
+			frame.Position = UDim2.new(0, 0, 0, 0)
 			frame.BackgroundColor3 = Color3.fromRGB(62, 166, 255)
 			frame.BackgroundTransparency = 0
 			gradient.Color = ColorSequence.new({
