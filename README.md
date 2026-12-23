@@ -45,9 +45,12 @@ scripts/
 
 ## AI 界面翻译
 
-- 支持 OpenAI 兼容接口，API Key 由使用者在执行器内填写
+- 当前主脚本为 v2.0（`ai-ui-translator-windui.luau`）
+- 支持 OpenAI 兼容接口、百度通用翻译、百度大模型翻译
 - 扫描 PlayerGui、CoreGui、gethui 以及 Workspace 中的 SurfaceGui / BillboardGui
-- 自动跳过图标字体、已经是目标语言的文本
+- 缓存版本化 + 跨服通用缓存池（LRU、zstd）；自适应并发/批量；按需扫描
+- 加载动效可切换“扫光 / 液态玻璃”，翻译完成白闪
+- 术语表、扩展占位符保护、单条校验失败重试
 - 配置与翻译缓存只写执行器本地，不包含在仓库里
 
 请不要把包含 API Key 的本地 `ai_ui_translator_config/` 或缓存文件上传到公开仓库。
