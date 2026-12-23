@@ -45,7 +45,7 @@ scripts/
 
 ## AI 界面翻译
 
-- 当前主脚本为 v2.0（`ai-ui-translator-windui.luau`）
+- 当前主脚本为 v2.1（`ai-ui-translator-windui.luau`），液态玻璃按 qyin-liquid-glass 重写为覆盖层近似
 - 支持 OpenAI 兼容接口、百度通用翻译、百度大模型翻译
 - 扫描 PlayerGui、CoreGui、gethui 以及 Workspace 中的 SurfaceGui / BillboardGui
 - 缓存版本化 + 跨服通用缓存池（LRU、zstd）；自适应并发/批量；按需扫描
