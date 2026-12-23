@@ -1776,7 +1776,7 @@ local function createEngine(cfg, ui)
 			frame.Size = UDim2.new(1, 10, 1, 6)
 			frame.Position = UDim2.new(0, -5, 0, -3)
 			frame.BackgroundColor3 = Color3.fromRGB(226, 241, 255)
-			frame.BackgroundTransparency = 0.84
+			frame.BackgroundTransparency = 0
 			frame.ClipsDescendants = true
 			local corner = Instance.new("UICorner")
 			corner.CornerRadius = UDim.new(0, radius)
