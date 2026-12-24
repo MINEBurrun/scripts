@@ -1107,17 +1107,32 @@ local function sanitizeGameName(value)
 	return s
 end
 
-local function resolveGameName()
-	local ok, name = pcall(function()
-		return game.Name
-	end)
-	if ok and type(name) == "string" and trim(name) ~= "" then
-		return sanitizeGameName(name)
+local function resolveGameName(placeId)
+	local names = rawget(env, "__AIUITranslatorGameNames")
+	if type(names) ~= "table" then
+		names = {}
+		rawset(env, "__AIUITranslatorGameNames", names)
 	end
-	return "未知游戏"
+	local cacheKey = tostring(placeId)
+	if type(names[cacheKey]) == "string" then
+		return names[cacheKey]
+	end
+	local name = nil
+	local ok, info = pcall(function()
+		return game:GetService("MarketplaceService"):GetProductInfo(placeId, Enum.InfoType.Asset)
+	end)
+	if ok and type(info) == "table" and type(info.Name) == "string" and trim(info.Name) ~= "" then
+		name = info.Name
+	end
+	if name == nil then
+		name = "未知游戏"
+	end
+	name = sanitizeGameName(name)
+	names[cacheKey] = name
+	return name
 end
 
-local GAME_NAME = resolveGameName()
+local GAME_NAME = resolveGameName(game.PlaceId)
 
 local function countTableKeys(t)
 	local n = 0
