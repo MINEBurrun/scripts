@@ -1,5 +1,5 @@
 -- ai-ui-translator-windui.luau
--- v2.3 · 通用 Roblox 客户端 · 界面翻译（WindUI 版）
+-- v2.4 · 通用 Roblox 客户端 · 界面翻译（WindUI 版）
 --
 -- 界面用 WindUI；引擎基于独立版 / VapeV4 UI 版，额外包含缓存池、可调并发、动效与统计：
 --   * 扫描 PlayerGui +（默认）gethui() 里其他脚本的面板
@@ -20,7 +20,7 @@
 -- 控制对象：getgenv().__AIUITranslatorWindUI
 --   :getEngine().stats / :save() / :stop(true) / :destroy()
 
-local VERSION = "2.3"
+local VERSION = "2.4"
 
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
@@ -963,6 +963,7 @@ end
 -- 文件里按目标语言分组，只保存真正改变了原文的译文；不保存 API Key。
 local CACHE_ROOT = "ai_ui_translator_cache"
 local CACHE_ENV_KEY = "__AIUITranslatorServerCache"
+local CACHE_LOADED_ENV_KEY = "__AIUITranslatorServerLoaded"
 local LEGACY_ENV_KEY = "__AIUITranslatorCache"
 local LEGACY_CACHE_FILE = "ai_ui_translator_cache.json"
 local MAX_CACHE_PER_SCOPE = 50000
@@ -1203,58 +1204,22 @@ end
 --   ai_ui_translator_cache/pool.json（同样 zstd 压缩，不保存 API Key）
 local POOL_FILE = CACHE_ROOT .. "/pool.json"
 local POOL_ENV_KEY = "__AIUITranslatorPoolCache"
-local POOL_LRU_ENV_KEY = "__AIUITranslatorPoolLRU"
-local POOL_SEQ_ENV_KEY = "__AIUITranslatorPoolSeq"
-local MAX_POOL_PER_LANGUAGE = 100000
-local MAX_POOL_FILE_BYTES = 32 * 1024 * 1024
-
-local function touchPoolKey(namespace, key)
-	local lru = rawget(env, POOL_LRU_ENV_KEY)
-	if type(lru) ~= "table" then
-		lru = {}
-		rawset(env, POOL_LRU_ENV_KEY, lru)
-	end
-	local seq = (rawget(env, POOL_SEQ_ENV_KEY) or 0) + 1
-	rawset(env, POOL_SEQ_ENV_KEY, seq)
-	local ns = lru[namespace]
-	if type(ns) ~= "table" then
-		ns = {}
-		lru[namespace] = ns
-	end
-	ns[key] = seq
-end
+local POOL_LOADED_KEY = "__AIUITranslatorPoolLoaded"
 
 local function loadPoolCache()
 	local pool = rawget(env, POOL_ENV_KEY)
+	if type(pool) == "table" and rawget(env, POOL_LOADED_KEY) == true then
+		return pool
+	end
 	if type(pool) ~= "table" then
 		pool = {}
 	end
-	local lru = rawget(env, POOL_LRU_ENV_KEY)
-	if type(lru) ~= "table" then
-		lru = {}
-	end
 	local content = readExecutorFile(POOL_FILE)
-	if content and #content > 0 and #content <= MAX_POOL_FILE_BYTES then
+	if content and #content > 0 then
 		local data = decodeCacheContent(content)
 		if type(data) == "table" then
 			for language, sourceMap in pairs(data) do
-				if type(language) == "string" and type(sourceMap) == "table" then
-					if language == "__lru" then
-						for ns, nsLru in pairs(sourceMap) do
-							if type(ns) == "string" and type(nsLru) == "table" then
-								local targetLru = lru[ns]
-								if type(targetLru) ~= "table" then
-									targetLru = {}
-									lru[ns] = targetLru
-								end
-								for source, seq in pairs(nsLru) do
-									if type(source) == "string" and type(seq) == "number" and (targetLru[source] == nil or seq > targetLru[source]) then
-										targetLru[source] = seq
-									end
-								end
-							end
-						end
-					else
+				if type(language) == "string" and language ~= "__lru" and type(sourceMap) == "table" then
 					local targetMap = pool[language]
 					if type(targetMap) ~= "table" then
 						targetMap = {}
@@ -1265,56 +1230,31 @@ local function loadPoolCache()
 							targetMap[source] = translation
 						end
 					end
-					end
 				end
 			end
 		end
 	end
 	rawset(env, POOL_ENV_KEY, pool)
-	rawset(env, POOL_LRU_ENV_KEY, lru)
+	rawset(env, POOL_LOADED_KEY, true)
 	return pool
 end
 
 local function makePoolSnapshot(pool)
 	local snapshot = {}
-	local lru = rawget(env, POOL_LRU_ENV_KEY)
-	local lruSnapshot = {}
 	for language, scope in pairs(pool) do
-		if type(language) == "string" and type(scope) == "table" then
-			local items = {}
+		if type(language) == "string" and language ~= "__lru" and type(scope) == "table" then
+			local entries = {}
 			local count = 0
-			local nsLru = type(lru) == "table" and type(lru[language]) == "table" and lru[language] or {}
 			for source, translation in pairs(scope) do
 				if type(source) == "string" and type(translation) == "string" then
+					entries[source] = translation
 					count = count + 1
-					items[#items + 1] = { source = source, translation = translation, touch = type(nsLru[source]) == "number" and nsLru[source] or 0 }
 				end
 			end
 			if count > 0 then
-				if count > MAX_POOL_PER_LANGUAGE then
-					table.sort(items, function(a, b)
-						return a.touch > b.touch
-					end)
-					count = MAX_POOL_PER_LANGUAGE
-				end
-				local entries = {}
-				local keptLru = {}
-				for i = 1, count do
-					local item = items[i]
-					entries[item.source] = item.translation
-					if item.touch > 0 then
-						keptLru[item.source] = item.touch
-					end
-				end
 				snapshot[language] = entries
-				if next(keptLru) then
-					lruSnapshot[language] = keptLru
-				end
 			end
 		end
-	end
-	if next(lruSnapshot) then
-		snapshot["__lru"] = lruSnapshot
 	end
 	return snapshot
 end
@@ -1329,7 +1269,7 @@ local function savePoolCache(pool)
 	end
 	ensureFolder(CACHE_ROOT)
 	local encoded = encodeServerSnapshot(snapshot)
-	if type(encoded) == "string" and #encoded <= MAX_POOL_FILE_BYTES then
+	if type(encoded) == "string" then
 		return writeExecutorFile(POOL_FILE, encoded) == true
 	end
 	return false
@@ -1354,6 +1294,10 @@ local function getSharedCache(placeId, jobId)
 
 	local serverKey = makeServerKey(placeId, jobId)
 	local serverCache = shared[serverKey]
+	local loadedMap = rawget(env, CACHE_LOADED_ENV_KEY)
+	if type(serverCache) == "table" and type(loadedMap) == "table" and loadedMap[serverKey] == true then
+		return shared, serverKey
+	end
 	if type(serverCache) ~= "table" then
 		serverCache = {}
 		shared[serverKey] = serverCache
@@ -1423,6 +1367,11 @@ local function getSharedCache(placeId, jobId)
 			writeExecutorFile(LEGACY_CACHE_FILE, "{}")
 		end
 	end
+	if type(loadedMap) ~= "table" then
+		loadedMap = {}
+		rawset(env, CACHE_LOADED_ENV_KEY, loadedMap)
+	end
+	loadedMap[serverKey] = true
 	return shared, serverKey
 end
 
@@ -1603,7 +1552,6 @@ local function createEngine(cfg, ui)
 				scheduleCacheSave()
 			end
 		end
-		touchPoolKey(cacheNamespace, key)
 		local hits = (hitCounts[key] or 0) + 1
 		hitCounts[key] = hits
 		if hits >= 3 then
@@ -2802,8 +2750,7 @@ local function createEngine(cfg, ui)
 							poolScope[key] = translatedValue
 							serverDirty = true
 							poolDirty = true
-							touchPoolKey(cacheNamespace, key)
-							freshUntil[key] = os.clock() + 5
+												freshUntil[key] = os.clock() + 5
 							keyText[key] = nil
 							singleOnly[key] = nil
 							invalidRetries[key] = nil
@@ -2822,8 +2769,7 @@ local function createEngine(cfg, ui)
 								poolScope[key] = key
 								serverDirty = true
 								poolDirty = true
-								touchPoolKey(cacheNamespace, key)
-								singleOnly[key] = nil
+														singleOnly[key] = nil
 								invalidRetries[key] = nil
 								keyText[key] = nil
 							end
@@ -2832,8 +2778,7 @@ local function createEngine(cfg, ui)
 							poolScope[key] = key
 							serverDirty = true
 							poolDirty = true
-							touchPoolKey(cacheNamespace, key)
-						end
+											end
 						if index % 4 == 0 then
 							engine.wakeScan = true
 							task.wait()
