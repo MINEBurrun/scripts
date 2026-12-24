@@ -3814,6 +3814,7 @@ local cfg = {
 	fxMode = "shimmer",
 	translationFlash = true,
 	completionFx = "snake",
+	autoSearchBridge = true,
 	adaptive = true,
 	glossaryText = "",
 }
