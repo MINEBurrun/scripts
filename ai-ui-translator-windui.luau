@@ -1,10 +1,10 @@
 -- ai-ui-translator-windui.luau
--- v2.4 · 通用 Roblox 客户端 · 界面翻译（WindUI 版）
+-- v2.5 · 通用 Roblox 客户端 · 界面翻译（WindUI 版）
 --
 -- 界面用 WindUI；引擎基于独立版 / VapeV4 UI 版，额外包含缓存池、可调并发、动效与统计：
 --   * 扫描 PlayerGui +（默认）gethui() 里其他脚本的面板
---   * 译文按「PlaceId + 服务器 JobId」分开缓存，zstd 压缩
---   * 通用缓存池（ai_ui_translator_cache/pool.json）：跨服务器/跨游戏复用译文
+--   * 译文按「游戏名 + PlaceId + 服务器 JobId + 目标语言」分文件缓存，zstd 压缩
+--   * 共享缓存池（ai_ui_translator_cache_v3/pool/<语言>.json）：跨服务器/跨游戏复用译文
 --   * 可见文本挂属性变化监听，缓存命中即时写回
 --   * 翻译加载动效：扫光 / 青音液态玻璃（Qyin）两种样式可切换
 --   * 翻译完成白闪；API Key 可留空（适配本地/云端 Hy-MT3 等无鉴权接口）
@@ -12,7 +12,7 @@
 --   * AI 并发数可调（默认 3，范围 1–8）、隐藏界面跳过、写回分批
 --   * 支持 OpenAI 兼容接口、百度通用翻译、百度大模型翻译
 --   * 缓存版本化、自适应调度、按需扫描、扩展占位符、术语表、JSON 约束、逐条写回、失败重试
---   * 缓存加固：尽量落盘原文不变的结果，旧命名空间回退复用，3 次命中进入热缓存
+--   * 缓存：按目标语言复用，翻译一次直接进热缓存并立即落盘当前游戏；命中结果也闪白
 -- 用法：执行后 WindUI 窗口里填 API Key（或执行前设置
 -- getgenv().__AIUITranslatorConfig，字段同独立版），点“应用并开始”。
 -- 接口页可选择目标语言，并“保存配置”（含 API Key）到执行器工作目录的
@@ -20,7 +20,7 @@
 -- 控制对象：getgenv().__AIUITranslatorWindUI
 --   :getEngine().stats / :save() / :stop(true) / :destroy()
 
-local VERSION = "2.4"
+local VERSION = "2.5"
 
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
@@ -958,27 +958,18 @@ local function translateBatch(providers, cfg, keys)
 end
 
 -- ───────────────────────── 持久化翻译缓存 ─────────────────────────
--- 按服务器（PlaceId + JobId）分开保存：
---   ai_ui_translator_cache/<PlaceId>/<JobId>.json
--- 文件里按目标语言分组，只保存真正改变了原文的译文；不保存 API Key。
-local CACHE_ROOT = "ai_ui_translator_cache"
-local CACHE_ENV_KEY = "__AIUITranslatorServerCache"
-local CACHE_LOADED_ENV_KEY = "__AIUITranslatorServerLoaded"
-local LEGACY_ENV_KEY = "__AIUITranslatorCache"
+-- 目录：ai_ui_translator_cache_v3/
+--   <游戏名>_<PlaceId>/<JobId>_<目标语言>.json   当前服务器缓存
+--   pool/<目标语言>.json                        跨游戏共享缓存池
+-- 缓存只按目标语言分组：换模型、换接口、换提示词仍可复用；不保存 API Key。
+local CACHE_ROOT = "ai_ui_translator_cache_v3"
+local CACHE_ENV_KEY = "__AIUITranslatorServerCacheV3"
+local CACHE_LOADED_ENV_KEY = "__AIUITranslatorServerLoadedV3"
+local POOL_ENV_KEY = "__AIUITranslatorPoolCacheV3"
+local POOL_LOADED_KEY = "__AIUITranslatorPoolLoadedV3"
+local LEGACY_CACHE_ROOT = "ai_ui_translator_cache"
 local LEGACY_CACHE_FILE = "ai_ui_translator_cache.json"
-local MAX_CACHE_PER_SCOPE = 50000
-local MAX_CACHE_FILE_BYTES = 16 * 1024 * 1024
-local CACHE_SCHEMA_VERSION = "v2"
-local PROMPT_VERSION = "p3"
-
-local function hashText(text)
-	local h = 0
-	text = tostring(text or "")
-	for i = 1, #text do
-		h = (h * 31 + string.byte(text, i)) % 2147483647
-	end
-	return h
-end
+local LEGACY_CLEANUP_KEY = "__AIUITranslatorLegacyCleanedV3"
 
 local function parseGlossary(text)
 	local map = {}
@@ -993,19 +984,6 @@ local function parseGlossary(text)
 		end
 	end
 	return map
-end
-
-local function makeCacheNamespace(cfg)
-	local provider = cfg.provider or "openai"
-	local model = provider == "openai" and tostring(cfg.model or "") or provider
-	return table.concat({
-		tostring(cfg.target or ""),
-		provider,
-		model,
-		PROMPT_VERSION,
-		CACHE_SCHEMA_VERSION,
-		tostring(hashText(cfg.glossaryText or "")),
-	}, "|")
 end
 
 local function readExecutorFile(name)
@@ -1091,8 +1069,8 @@ local function decodeCacheContent(content)
 	return nil, wasCompressed
 end
 
-local function encodeServerSnapshot(snapshot)
-	local ok, json = pcall(HttpService.JSONEncode, HttpService, snapshot)
+local function encodeCacheContent(data)
+	local ok, json = pcall(HttpService.JSONEncode, HttpService, data)
 	if not ok or type(json) ~= "string" then
 		return nil
 	end
@@ -1115,25 +1093,39 @@ local function sanitizePathPart(value)
 	return s
 end
 
-local function makeServerKey(placeId, jobId)
-	local job = tostring(jobId or "")
-	if job == "" then
-		job = "_local"
+local function sanitizeGameName(value)
+	local s = tostring(value or "")
+	s = s:gsub("[%c/\\:*?\"<>|]+", " ")
+	s = s:gsub("^%s+", ""):gsub("%s+$", "")
+	s = s:gsub("%s+", "_")
+	if s == "" then
+		s = "未知游戏"
 	end
-	return sanitizePathPart(placeId) .. "/" .. sanitizePathPart(job)
+	if #s > 48 then
+		local cut = 48
+		while cut > 1 do
+			local nextByte = string.byte(s, cut + 1)
+			if nextByte == nil or nextByte < 128 or nextByte >= 192 then
+				break
+			end
+			cut = cut - 1
+		end
+		s = s:sub(1, cut)
+	end
+	return s
 end
 
-local function getServerFolder(placeId)
-	return CACHE_ROOT .. "/" .. sanitizePathPart(placeId)
+local function resolveGameName()
+	local ok, name = pcall(function()
+		return game.Name
+	end)
+	if ok and type(name) == "string" and trim(name) ~= "" then
+		return sanitizeGameName(name)
+	end
+	return "未知游戏"
 end
 
-local function getServerFile(placeId, jobId)
-	local job = tostring(jobId or "")
-	if job == "" then
-		job = "_local"
-	end
-	return getServerFolder(placeId) .. "/" .. sanitizePathPart(job) .. ".json"
-end
+local GAME_NAME = resolveGameName()
 
 local function countTableKeys(t)
 	local n = 0
@@ -1143,251 +1135,182 @@ local function countTableKeys(t)
 	return n
 end
 
-local function mergeLanguageMaps(targetServer, sourceServer)
-	if type(sourceServer) ~= "table" then
-		return false
-	end
-	local changed = false
-	for language, sourceMap in pairs(sourceServer) do
-		if type(language) == "string" and type(sourceMap) == "table" then
-			local targetMap = targetServer[language]
-			if type(targetMap) ~= "table" then
-				targetMap = {}
-				targetServer[language] = targetMap
-			end
-			for source, translation in pairs(sourceMap) do
-				if type(source) == "string" and type(translation) == "string" and targetMap[source] == nil then
-					targetMap[source] = translation
-					changed = true
-				end
-			end
-		end
-	end
-	return changed
+local function getServerFolder(placeId)
+	return CACHE_ROOT .. "/" .. GAME_NAME .. "_" .. sanitizePathPart(placeId)
 end
 
-local function makeServerSnapshot(serverCache)
-	local snapshot = {}
-	for language, scope in pairs(serverCache) do
-		if type(language) == "string" and type(scope) == "table" then
-			local entries = {}
-			local count = 0
-			for source, translation in pairs(scope) do
-				if type(source) == "string" and type(translation) == "string" then
-					entries[source] = translation
-					count = count + 1
-					if count >= MAX_CACHE_PER_SCOPE then
-						break
+local function getJobName(jobId)
+	local job = tostring(jobId or "")
+	if job == "" then
+		job = "本地服务器"
+	end
+	return sanitizePathPart(job)
+end
+
+local function getServerFile(placeId, jobId, target)
+	return getServerFolder(placeId) .. "/" .. getJobName(jobId) .. "_" .. sanitizePathPart(target) .. ".json"
+end
+
+local function getServerCacheKey(placeId, jobId, target)
+	return getServerFile(placeId, jobId, target)
+end
+
+local function getPoolFile(target)
+	return CACHE_ROOT .. "/pool/" .. sanitizePathPart(target) .. ".json"
+end
+
+-- 旧版缓存（数字文件夹 / 单文件 / pool.json）直接丢弃；只清理旧目录，不动新目录
+local function removeLegacyPath(path, depth)
+	if depth > 6 then
+		return
+	end
+	local isfolder = getExecutorFunction("isfolder")
+	local listfiles = getExecutorFunction("listfiles")
+	local delfolder = getExecutorFunction("delfolder")
+	local delfile = getExecutorFunction("delfile")
+	local isDir = false
+	if type(isfolder) == "function" then
+		local ok, result = pcall(isfolder, path)
+		isDir = ok and result == true
+	end
+	if isDir then
+		if type(listfiles) == "function" then
+			local ok, entries = pcall(listfiles, path)
+			if ok and type(entries) == "table" then
+				for _, entry in ipairs(entries) do
+					local name = tostring(entry)
+					if name ~= "" and not name:find("/", 1, true) and not name:find("\\", 1, true) then
+						removeLegacyPath(path .. "/" .. name, depth + 1)
 					end
 				end
 			end
-			if count > 0 then
-				snapshot[language] = entries
-			end
 		end
+		if type(delfolder) == "function" then
+			pcall(delfolder, path)
+		end
+		return
 	end
-	return snapshot
+	if type(delfile) == "function" then
+		pcall(delfile, path)
+	end
 end
 
-local function saveServerCache(serverCache, placeId, jobId)
-	ensureFolder(CACHE_ROOT)
-	ensureFolder(getServerFolder(placeId))
-	local snapshot = makeServerSnapshot(serverCache)
-	local encoded = encodeServerSnapshot(snapshot)
-	if type(encoded) == "string" and #encoded <= MAX_CACHE_FILE_BYTES then
-		return writeExecutorFile(getServerFile(placeId, jobId), encoded) == true
+local function cleanupLegacyCaches()
+	if rawget(env, LEGACY_CLEANUP_KEY) == true then
+		return
 	end
-	return false
+	rawset(env, LEGACY_CLEANUP_KEY, true)
+	pcall(function()
+		removeLegacyPath(LEGACY_CACHE_FILE, 0)
+		removeLegacyPath(LEGACY_CACHE_ROOT, 0)
+	end)
 end
 
--- 通用缓存池：跨服务器/跨游戏共享的译文池，按目标语言分组
---   ai_ui_translator_cache/pool.json（同样 zstd 压缩，不保存 API Key）
-local POOL_FILE = CACHE_ROOT .. "/pool.json"
-local POOL_ENV_KEY = "__AIUITranslatorPoolCache"
-local POOL_LOADED_KEY = "__AIUITranslatorPoolLoaded"
+task.spawn(function()
+	pcall(cleanupLegacyCaches)
+end)
 
-local function loadPoolCache()
-	local pool = rawget(env, POOL_ENV_KEY)
-	if type(pool) == "table" and rawget(env, POOL_LOADED_KEY) == true then
-		return pool
+-- 共享缓存池按目标语言分文件加载；同一执行器里加载过就不再读盘
+local function loadPoolScope(target)
+	local pools = rawget(env, POOL_ENV_KEY)
+	if type(pools) ~= "table" then
+		pools = {}
+		rawset(env, POOL_ENV_KEY, pools)
 	end
-	if type(pool) ~= "table" then
-		pool = {}
+	local loaded = rawget(env, POOL_LOADED_KEY)
+	if type(loaded) ~= "table" then
+		loaded = {}
+		rawset(env, POOL_LOADED_KEY, loaded)
 	end
-	local content = readExecutorFile(POOL_FILE)
+	local targetKey = tostring(target or "")
+	local scope = pools[targetKey]
+	if type(scope) == "table" and loaded[targetKey] == true then
+		return scope
+	end
+	if type(scope) ~= "table" then
+		scope = {}
+		pools[targetKey] = scope
+	end
+	local content = readExecutorFile(getPoolFile(targetKey))
 	if content and #content > 0 then
 		local data = decodeCacheContent(content)
 		if type(data) == "table" then
-			for language, sourceMap in pairs(data) do
-				if type(language) == "string" and language ~= "__lru" and type(sourceMap) == "table" then
-					local targetMap = pool[language]
-					if type(targetMap) ~= "table" then
-						targetMap = {}
-						pool[language] = targetMap
-					end
-					for source, translation in pairs(sourceMap) do
-						if type(source) == "string" and type(translation) == "string" and targetMap[source] == nil then
-							targetMap[source] = translation
-						end
-					end
+			for source, translation in pairs(data) do
+				if type(source) == "string" and type(translation) == "string" and scope[source] == nil then
+					scope[source] = translation
 				end
 			end
 		end
 	end
-	rawset(env, POOL_ENV_KEY, pool)
-	rawset(env, POOL_LOADED_KEY, true)
-	return pool
+	loaded[targetKey] = true
+	return scope
 end
 
-local function makePoolSnapshot(pool)
-	local snapshot = {}
-	for language, scope in pairs(pool) do
-		if type(language) == "string" and language ~= "__lru" and type(scope) == "table" then
-			local entries = {}
-			local count = 0
-			for source, translation in pairs(scope) do
-				if type(source) == "string" and type(translation) == "string" then
-					entries[source] = translation
-					count = count + 1
-				end
-			end
-			if count > 0 then
-				snapshot[language] = entries
-			end
-		end
-	end
-	return snapshot
-end
-
-local function savePoolCache(pool)
-	if type(pool) ~= "table" then
+local function savePoolCache(scope, target)
+	if type(scope) ~= "table" then
 		return false
 	end
-	local snapshot = makePoolSnapshot(pool)
-	if countTableKeys(snapshot) == 0 then
+	if countTableKeys(scope) == 0 then
 		return true
 	end
 	ensureFolder(CACHE_ROOT)
-	local encoded = encodeServerSnapshot(snapshot)
+	ensureFolder(CACHE_ROOT .. "/pool")
+	local encoded = encodeCacheContent(scope)
 	if type(encoded) == "string" then
-		return writeExecutorFile(POOL_FILE, encoded) == true
+		return writeExecutorFile(getPoolFile(target), encoded) == true
 	end
 	return false
 end
 
-local function getPoolScope(target)
-	local pool = loadPoolCache()
-	local targetKey = tostring(target or "")
-	local scope = pool[targetKey]
-	if type(scope) ~= "table" then
-		scope = {}
-		pool[targetKey] = scope
-	end
-	return pool, scope
-end
-
-local function getSharedCache(placeId, jobId)
+local function getSharedCache(placeId, jobId, target)
 	local shared = rawget(env, CACHE_ENV_KEY)
 	if type(shared) ~= "table" then
 		shared = {}
+		rawset(env, CACHE_ENV_KEY, shared)
 	end
-
-	local serverKey = makeServerKey(placeId, jobId)
-	local serverCache = shared[serverKey]
-	local loadedMap = rawget(env, CACHE_LOADED_ENV_KEY)
-	if type(serverCache) == "table" and type(loadedMap) == "table" and loadedMap[serverKey] == true then
+	local loaded = rawget(env, CACHE_LOADED_ENV_KEY)
+	if type(loaded) ~= "table" then
+		loaded = {}
+		rawset(env, CACHE_LOADED_ENV_KEY, loaded)
+	end
+	local serverKey = getServerCacheKey(placeId, jobId, target)
+	local cache = shared[serverKey]
+	if type(cache) == "table" and loaded[serverKey] == true then
 		return shared, serverKey
 	end
-	if type(serverCache) ~= "table" then
-		serverCache = {}
-		shared[serverKey] = serverCache
+	if type(cache) ~= "table" then
+		cache = {}
+		shared[serverKey] = cache
 	end
-	local changed = false
-
-	-- 新格式：当前服务器自己的文件
-	local content = readExecutorFile(getServerFile(placeId, jobId))
-	if content and #content > 0 and #content <= MAX_CACHE_FILE_BYTES then
-		local data, wasCompressed = decodeCacheContent(content)
+	local content = readExecutorFile(getServerFile(placeId, jobId, target))
+	if content and #content > 0 then
+		local data = decodeCacheContent(content)
 		if type(data) == "table" then
-			if mergeLanguageMaps(serverCache, data) then
-				changed = true
-			end
-			if not wasCompressed and getCompressor() then
-				-- 旧的明文 JSON 中转成 zstd 压缩
-				changed = true
-			end
-		end
-	end
-
-	-- 旧格式 1：内存里的按 PlaceId 缓存
-	local legacyEnv = rawget(env, LEGACY_ENV_KEY)
-	if type(legacyEnv) == "table" and type(legacyEnv[tostring(placeId)]) == "table" then
-		if mergeLanguageMaps(serverCache, legacyEnv[tostring(placeId)]) then
-			changed = true
-		end
-	end
-
-	-- 旧格式 2：单个 ai_ui_translator_cache.json，把当前游戏的数据搬进当前服务器
-	local legacyContent = readExecutorFile(LEGACY_CACHE_FILE)
-	local legacyData = nil
-	if legacyContent and #legacyContent > 0 then
-		local ok, legacy = pcall(HttpService.JSONDecode, HttpService, legacyContent)
-		if ok and type(legacy) == "table" then
-			local legacyForPlace = legacy[tostring(placeId)]
-			if type(legacyForPlace) == "table" then
-				if mergeLanguageMaps(serverCache, legacyForPlace) then
-					changed = true
+			for source, translation in pairs(data) do
+				if type(source) == "string" and type(translation) == "string" then
+					cache[source] = translation
 				end
-				legacyData = legacy
 			end
 		end
 	end
-
-	rawset(env, CACHE_ENV_KEY, shared)
-	local saved = true
-	if changed then
-		saved = saveServerCache(serverCache, placeId, jobId)
-	end
-
-	-- 新服务器文件写成功后，再删除/裁剪旧单文件，避免写失败丢缓存
-	if legacyData and saved then
-		local placeKey = tostring(placeId)
-		legacyData[placeKey] = nil
-		local hasOtherPlaces = false
-		for _ in pairs(legacyData) do
-			hasOtherPlaces = true
-			break
-		end
-		if hasOtherPlaces then
-			local okEnc, encoded = pcall(HttpService.JSONEncode, HttpService, legacyData)
-			if okEnc and type(encoded) == "string" then
-				writeExecutorFile(LEGACY_CACHE_FILE, encoded)
-			end
-		elseif not deleteExecutorFile(LEGACY_CACHE_FILE) then
-			writeExecutorFile(LEGACY_CACHE_FILE, "{}")
-		end
-	end
-	if type(loadedMap) ~= "table" then
-		loadedMap = {}
-		rawset(env, CACHE_LOADED_ENV_KEY, loadedMap)
-	end
-	loadedMap[serverKey] = true
+	loaded[serverKey] = true
 	return shared, serverKey
 end
 
-local function getCacheScope(shared, serverKey, target)
-	local serverCache = shared[serverKey]
-	if type(serverCache) ~= "table" then
-		serverCache = {}
-		shared[serverKey] = serverCache
+local function saveServerCache(cache, placeId, jobId, target)
+	if type(cache) ~= "table" then
+		return false
 	end
-	local targetKey = tostring(target or "")
-	local scope = serverCache[targetKey]
-	if type(scope) ~= "table" then
-		scope = {}
-		serverCache[targetKey] = scope
+	if countTableKeys(cache) == 0 then
+		return true
 	end
-	return scope
+	ensureFolder(CACHE_ROOT)
+	ensureFolder(getServerFolder(placeId))
+	local encoded = encodeCacheContent(cache)
+	if type(encoded) == "string" then
+		return writeExecutorFile(getServerFile(placeId, jobId, target), encoded) == true
+	end
+	return false
 end
 
 local function getGethuiRoot()
@@ -1486,39 +1409,16 @@ local function createEngine(cfg, ui)
 
 	local placeId = game.PlaceId
 	local jobId = game.JobId
-	local sharedCache, serverKey = getSharedCache(placeId, jobId)
-	local cacheNamespace = makeCacheNamespace(cfg)
-	local cache = getCacheScope(sharedCache, serverKey, cacheNamespace)
-	local poolCache, poolScope = getPoolScope(cacheNamespace)
+	local sharedCache, serverKey = getSharedCache(placeId, jobId, cfg.target)
+	local cache = sharedCache[serverKey]
+	local poolScope = loadPoolScope(cfg.target)
 	local cacheSaveScheduled = false
 	local lastCacheSaveAt = os.clock()
-	local CACHE_SAVE_INTERVAL = 5
+	local CACHE_SAVE_INTERVAL = 1
 	local hotCache = {}
-	local hitCounts = {}
-	local fallbackCache = {}
 	local serverDirty = false
 	local poolDirty = false
 	local scheduleCacheSave = nil
-
-	local function absorbFallbackScopes(maps, target)
-		if type(maps) ~= "table" then
-			return
-		end
-		local targetName = tostring(target or "")
-		local prefix = targetName .. "|"
-		for namespace, scope in pairs(maps) do
-			if type(scope) == "table" and type(namespace) == "string"
-				and (namespace == targetName or namespace:sub(1, #prefix) == prefix) then
-				for source, translation in pairs(scope) do
-					if type(source) == "string" and type(translation) == "string" and fallbackCache[source] == nil then
-						fallbackCache[source] = translation
-					end
-				end
-			end
-		end
-	end
-	absorbFallbackScopes(sharedCache[serverKey], cfg.target)
-	absorbFallbackScopes(poolCache, cfg.target)
 
 	local function getCached(key)
 		local value = hotCache[key]
@@ -1527,48 +1427,44 @@ local function createEngine(cfg, ui)
 			return value
 		end
 		value = cache[key]
-		local fromServer = value ~= nil
 		if value == nil then
 			value = poolScope[key]
 		end
 		if value == nil then
-			value = fallbackCache[key]
-		end
-		if value == nil then
 			return nil
 		end
-		-- 有缓存就复用并尽快落盘：旧命名空间/旧语言键的结果也迁移进当前缓存
-		if not fromServer and cache[key] == nil then
+		-- 命中后直接进内存热缓存，并把缺少的一侧补进缓存
+		hotCache[key] = value
+		local changed = false
+		if cache[key] == nil then
 			cache[key] = value
 			serverDirty = true
-			if scheduleCacheSave then
-				scheduleCacheSave()
-			end
+			changed = true
 		end
 		if poolScope[key] == nil then
 			poolScope[key] = value
 			poolDirty = true
-			if scheduleCacheSave then
-				scheduleCacheSave()
-			end
+			changed = true
 		end
-		local hits = (hitCounts[key] or 0) + 1
-		hitCounts[key] = hits
-		if hits >= 3 then
-			hotCache[key] = value
+		if changed and scheduleCacheSave then
+			scheduleCacheSave()
 		end
 		return value
 	end
 
-	local function saveCacheNow()
-		lastCacheSaveAt = os.clock()
+	local function saveServerNow()
 		local serverCache = sharedCache[serverKey]
 		if serverDirty and type(serverCache) == "table" then
-			if saveServerCache(serverCache, placeId, jobId) then
+			if saveServerCache(serverCache, placeId, jobId, cfg.target) then
 				serverDirty = false
 			end
 		end
-		if poolDirty and savePoolCache(poolCache) then
+	end
+
+	local function saveCacheNow()
+		lastCacheSaveAt = os.clock()
+		saveServerNow()
+		if poolDirty and savePoolCache(poolScope, cfg.target) then
 			poolDirty = false
 		end
 	end
@@ -1578,13 +1474,26 @@ local function createEngine(cfg, ui)
 			return
 		end
 		cacheSaveScheduled = true
-		local waitSeconds = math.max(1, CACHE_SAVE_INTERVAL - (os.clock() - lastCacheSaveAt))
+		local waitSeconds = math.max(0.2, CACHE_SAVE_INTERVAL - (os.clock() - lastCacheSaveAt))
 		task.delay(waitSeconds, function()
 			cacheSaveScheduled = false
 			if engine.running then
 				saveCacheNow()
 			end
 		end)
+	end
+
+	-- 当前游戏的服务器缓存也补进共享池，其他游戏/服务器可直接命中
+	local seededPool = false
+	for source, translation in pairs(cache) do
+		if poolScope[source] == nil then
+			poolScope[source] = translation
+			seededPool = true
+		end
+	end
+	if seededPool then
+		poolDirty = true
+		scheduleCacheSave()
 	end
 
 	engine.stats.translated = countTableKeys(cache)
@@ -1595,7 +1504,7 @@ local function createEngine(cfg, ui)
 	end
 	engine.cache = cache
 	engine.pool = poolScope
-	engine.cacheKey = cacheNamespace
+	engine.cacheKey = cfg.target
 	engine.adaptive = adaptive
 	engine.concurrency = MAX_CONCURRENT_REQUESTS
 
@@ -2168,18 +2077,19 @@ local function createEngine(cfg, ui)
 
 		local translated = nil
 		local templateKey = newNorm
-		local template = getCached(newNorm)
-		if template ~= nil then
-			translated = fillTranslation(template, newNums, newColors, newBreaks, newExtras)
-		else
-			local oldTemplate = getCached(oldNorm)
-			if oldTemplate ~= nil then
-				templateKey = oldNorm
-				translated = fillTranslation(oldTemplate, oldNums)
-			end
-		end
-		if translated == nil and type(cfg.glossary) == "table" and type(cfg.glossary[core]) == "string" then
+		if type(cfg.glossary) == "table" and type(cfg.glossary[core]) == "string" then
 			translated = cfg.glossary[core]
+		else
+			local template = getCached(newNorm)
+			if template ~= nil then
+				translated = fillTranslation(template, newNums, newColors, newBreaks, newExtras)
+			else
+				local oldTemplate = getCached(oldNorm)
+				if oldTemplate ~= nil then
+					templateKey = oldNorm
+					translated = fillTranslation(oldTemplate, oldNums)
+				end
+			end
 		end
 
 		if translated ~= nil then
@@ -2218,9 +2128,9 @@ local function createEngine(cfg, ui)
 				end
 				wrote = true
 			end
-			if isFresh then
-				playFlash(inst)
-			else
+			-- 新译文和缓存命中的译文都闪白
+			playFlash(inst)
+			if not isFresh then
 				engine.stats.cacheHits = engine.stats.cacheHits + 1
 			end
 
@@ -2748,9 +2658,10 @@ local function createEngine(cfg, ui)
 							end
 							cache[key] = translatedValue
 							poolScope[key] = translatedValue
+							hotCache[key] = translatedValue
 							serverDirty = true
 							poolDirty = true
-												freshUntil[key] = os.clock() + 5
+							freshUntil[key] = os.clock() + 5
 							keyText[key] = nil
 							singleOnly[key] = nil
 							invalidRetries[key] = nil
@@ -2767,18 +2678,20 @@ local function createEngine(cfg, ui)
 							else
 								cache[key] = key
 								poolScope[key] = key
+								hotCache[key] = key
 								serverDirty = true
 								poolDirty = true
-														singleOnly[key] = nil
+								singleOnly[key] = nil
 								invalidRetries[key] = nil
 								keyText[key] = nil
 							end
 						else
 							cache[key] = key
 							poolScope[key] = key
+							hotCache[key] = key
 							serverDirty = true
 							poolDirty = true
-											end
+						end
 						if index % 4 == 0 then
 							engine.wakeScan = true
 							task.wait()
@@ -2813,6 +2726,7 @@ local function createEngine(cfg, ui)
 					end
 					applyHotTargets(batch)
 					engine.wakeScan = true
+					saveServerNow()
 					scheduleCacheSave()
 				else
 					requeueBatch(batch, isHot)
@@ -3223,14 +3137,8 @@ local lastErrorNotifyAt = 0
 local shutdown
 
 local function notify(title, content, icon, duration)
-	pcall(function()
-		WindUI:Notify({
-			Title = title or "界面翻译",
-			Content = tostring(content or ""),
-			Icon = icon or "info",
-			Duration = duration or 3,
-		})
-	end)
+	-- 不弹窗、不发通知：状态和错误只显示在面板的状态栏
+	return nil
 end
 
 local function setStatus(message, isError)
@@ -3934,7 +3842,7 @@ InfoTab:Paragraph({
 })
 InfoTab:Paragraph({
 	Title = "缓存",
-	Desc = "服务器缓存按 PlaceId 与 JobId 分开保存；通用缓存池位于 ai_ui_translator_cache/pool.json，跨服、跨游戏复用。\n缓存按模型、提示词版本与目标语言分开，切换模型不会误用旧译文；占位符、颜色码、数字、时间、百分比、URL、@用户名与 <br> 都会被保留。",
+	Desc = "缓存文件在 ai_ui_translator_cache_v3/<游戏名>_<PlaceId>/<JobId>_<语言>.json，共享池在 pool/<语言>.json，无条数限制。\n缓存只按目标语言复用，切换模型或接口也能命中；占位符、颜色码、数字、时间、百分比、URL、@用户名与 <br> 都会被保留。",
 	Image = "info",
 	TextSize = 14,
 })
@@ -3946,7 +3854,7 @@ InfoTab:Paragraph({
 })
 InfoTab:Paragraph({
 	Title = "动效",
-	Desc = "等待译文时可切换“扫光”或“液态玻璃”两种覆盖效果；译文写入后播放一次白闪。",
+	Desc = "等待译文时可切换“扫光”或“液态玻璃”两种覆盖效果；新译文和缓存命中的译文写入后都会播放一次白闪。",
 	Image = "info",
 	TextSize = 14,
 })
