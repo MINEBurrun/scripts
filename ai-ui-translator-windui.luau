@@ -1345,19 +1345,36 @@ local function resolveGameName(placeId)
 	if type(names[cacheKey]) == "string" then
 		return names[cacheKey]
 	end
-	local name = nil
-	local ok, info = pcall(function()
-		return game:GetService("MarketplaceService"):GetProductInfo(placeId, Enum.InfoType.Asset)
+	local resolvedName = nil
+	local finished = false
+	task.spawn(function()
+		local ok, info = pcall(function()
+			return game:GetService("MarketplaceService"):GetProductInfo(placeId, Enum.InfoType.Asset)
+		end)
+		if ok and type(info) == "table" and type(info.Name) == "string" and trim(info.Name) ~= "" then
+			resolvedName = sanitizeGameName(info.Name)
+			names[cacheKey] = resolvedName
+		end
+		finished = true
 	end)
-	if ok and type(info) == "table" and type(info.Name) == "string" and trim(info.Name) ~= "" then
-		name = info.Name
+	local deadline = os.clock() + 1.5
+	while not finished and os.clock() < deadline do
+		task.wait(0.05)
 	end
-	if name == nil then
-		name = "未知游戏"
+	if resolvedName then
+		return resolvedName
 	end
-	name = sanitizeGameName(name)
-	names[cacheKey] = name
-	return name
+	-- 网络接口卡住时不要拖住整个脚本；下次执行会使用后台拿到的真实游戏名
+	local okName, gameName = pcall(function()
+		return game.Name
+	end)
+	if okName and type(gameName) == "string" then
+		gameName = trim(gameName)
+		if gameName ~= "" and gameName ~= "Ugc" and gameName ~= "Game" and gameName ~= "Place" then
+			return sanitizeGameName(gameName)
+		end
+	end
+	return "未知游戏"
 end
 
 local GAME_NAME = resolveGameName(game.PlaceId)
@@ -1478,18 +1495,27 @@ local function loadPoolScope(target)
 		pools[targetKey] = scope
 	end
 	local content = readExecutorFile(getPoolFile(targetKey))
+	local needsClean = false
 	if content and #content > 0 then
 		local data = decodeCacheContent(content)
 		if type(data) == "table" then
 			for source, translation in pairs(data) do
-				if type(source) == "string" and type(translation) == "string" and scope[source] == nil and translationLooksReasonable(source, translation) then
-					scope[source] = translation
+				if type(source) == "string" and type(translation) == "string" then
+					if translationLooksReasonable(source, translation) then
+						if scope[source] == nil then
+							scope[source] = translation
+						end
+					else
+						needsClean = true
+					end
+				else
+					needsClean = true
 				end
 			end
 		end
 	end
 	loaded[targetKey] = true
-	return scope
+	return scope, needsClean
 end
 
 local function savePoolCache(scope, target)
@@ -1529,18 +1555,25 @@ local function getSharedCache(placeId, jobId, target)
 		shared[serverKey] = cache
 	end
 	local content = readExecutorFile(getServerFile(placeId, jobId, target))
+	local needsClean = false
 	if content and #content > 0 then
 		local data = decodeCacheContent(content)
 		if type(data) == "table" then
 			for source, translation in pairs(data) do
-				if type(source) == "string" and type(translation) == "string" and translationLooksReasonable(source, translation) then
-					cache[source] = translation
+				if type(source) == "string" and type(translation) == "string" then
+					if translationLooksReasonable(source, translation) then
+						cache[source] = translation
+					else
+						needsClean = true
+					end
+				else
+					needsClean = true
 				end
 			end
 		end
 	end
 	loaded[serverKey] = true
-	return shared, serverKey
+	return shared, serverKey, needsClean
 end
 
 local function saveServerCache(cache, placeId, jobId, target)
@@ -1656,15 +1689,15 @@ local function createEngine(cfg, ui)
 
 	local placeId = game.PlaceId
 	local jobId = game.JobId
-	local sharedCache, serverKey = getSharedCache(placeId, jobId, cfg.target)
+	local sharedCache, serverKey, serverNeedsClean = getSharedCache(placeId, jobId, cfg.target)
 	local cache = sharedCache[serverKey]
-	local poolScope = loadPoolScope(cfg.target)
+	local poolScope, poolNeedsClean = loadPoolScope(cfg.target)
 	local cacheSaveScheduled = false
 	local lastCacheSaveAt = os.clock()
 	local CACHE_SAVE_INTERVAL = 1
 	local hotCache = {}
-	local serverDirty = false
-	local poolDirty = false
+	local serverDirty = serverNeedsClean == true
+	local poolDirty = poolNeedsClean == true
 	local scheduleCacheSave = nil
 
 	local function getCached(key)
@@ -1746,6 +1779,10 @@ local function createEngine(cfg, ui)
 				saveCacheNow()
 			end
 		end)
+	end
+
+	if serverDirty or poolDirty then
+		scheduleCacheSave()
 	end
 
 	-- 当前游戏的服务器缓存也补进共享池，其他游戏/服务器可直接命中
@@ -3199,7 +3236,7 @@ local function createEngine(cfg, ui)
 		end
 	end
 
-	local function restoreTexts()
+	local function restoreTexts(forceRestore)
 		for inst, state in pairs(states) do
 			if inst.Parent ~= nil and state.applied and state.orig then
 				local prop = getTextProp(inst)
@@ -3207,7 +3244,7 @@ local function createEngine(cfg, ui)
 					local ok, current = pcall(function()
 						return inst[prop]
 					end)
-					if ok and current == state.applied then
+					if ok and (current == state.applied or (forceRestore and forceRestore[inst])) then
 						pcall(function()
 							inst[prop] = state.orig
 						end)
@@ -3222,9 +3259,13 @@ local function createEngine(cfg, ui)
 			return
 		end
 		engine.running = false
+		local activeCompletion = {}
+		for inst in pairs(completionAnim) do
+			activeCompletion[inst] = true
+		end
 		completionAnim = {}
 		if restore then
-			restoreTexts()
+			restoreTexts(activeCompletion)
 		end
 		releaseAllFx()
 		for _, connection in ipairs(connections) do
@@ -3349,46 +3390,66 @@ local function createEngine(cfg, ui)
 		return matches
 	end
 
+	local function isBackpackContext(inst)
+		local parent = inst and inst.Parent
+		local depth = 0
+		while parent and depth < 8 do
+			local parentName = tostring(parent.Name):lower()
+			if parentName:find("backpack", 1, true) or parentName:find("inventory", 1, true)
+				or parentName:find("item", 1, true) or parentName:find("shop", 1, true)
+				or parentName:find("store", 1, true) or parentName:find("背包", 1, true)
+				or parentName:find("物品", 1, true) or parentName:find("道具", 1, true)
+				or parentName:find("库存", 1, true) or parentName:find("商店", 1, true)
+				or parentName:find("仓库", 1, true) then
+				return true
+			end
+			parent = parent.Parent
+			depth = depth + 1
+		end
+		return false
+	end
+
+	local function searchBoxScore(box)
+		if not box or not box:IsA("TextBox") then
+			return 0
+		end
+		if ui.gui and (box == ui.gui or box:IsDescendantOf(ui.gui)) then
+			return 0
+		end
+		local score = 0
+		local name = tostring(box.Name):lower()
+		local placeholder = tostring(box.PlaceholderText or ""):lower()
+		if name:find("search", 1, true) or placeholder:find("search", 1, true)
+			or name:find("find", 1, true) or placeholder:find("find", 1, true)
+			or name:find("filter", 1, true) or placeholder:find("filter", 1, true)
+			or name:find("query", 1, true) or placeholder:find("query", 1, true)
+			or name:find("搜索", 1, true) or placeholder:find("搜索", 1, true)
+			or name:find("查找", 1, true) or placeholder:find("查找", 1, true)
+			or name:find("筛选", 1, true) or placeholder:find("筛选", 1, true)
+			or name:find("查询", 1, true) or placeholder:find("查询", 1, true) then
+			score = score + 10
+		end
+		if isBackpackContext(box) then
+			score = score + 5
+		end
+		return score
+	end
+
 	local function findGameSearchBox()
 		local playerGui = localPlayer:FindFirstChild("PlayerGui")
 		if not playerGui then
 			return nil
 		end
 		local best = nil
-		local bestScore = -1
+		local bestScore = 0
 		for _, descendant in ipairs(playerGui:GetDescendants()) do
-			if descendant:IsA("TextBox")
-				and not (ui.gui and (descendant == ui.gui or descendant:IsDescendantOf(ui.gui)))
-				and isVisibleNow(descendant) then
-				local score = 0
-				local name = tostring(descendant.Name):lower()
-				local placeholder = tostring(descendant.PlaceholderText or ""):lower()
-				if name:find("search", 1, true) or placeholder:find("search", 1, true)
-					or name:find("find", 1, true) or placeholder:find("find", 1, true)
-					or name:find("搜索", 1, true) or placeholder:find("搜索", 1, true)
-					or name:find("查找", 1, true) or placeholder:find("查找", 1, true) then
-					score = score + 10
-				end
-				local parent = descendant.Parent
-				local depth = 0
-				while parent and depth < 8 do
-					local parentName = tostring(parent.Name):lower()
-					if parentName:find("backpack", 1, true) or parentName:find("inventory", 1, true)
-						or parentName:find("item", 1, true) or parentName:find("背包", 1, true)
-						or parentName:find("物品", 1, true) or parentName:find("库存", 1, true) then
-						score = score + 5
-					end
-					parent = parent.Parent
-					depth = depth + 1
-				end
+			if descendant:IsA("TextBox") and isVisibleNow(descendant) then
+				local score = searchBoxScore(descendant)
 				if score > bestScore then
 					best = descendant
 					bestScore = score
 				end
 			end
-		end
-		if bestScore <= 0 then
-			return nil
 		end
 		return best
 	end
@@ -3430,6 +3491,154 @@ local function createEngine(cfg, ui)
 			box.Text = source
 		end)
 		return ok, source
+	end
+
+	-- 自动搜索桥：在游戏搜索框输入译名后，自动换回原文触发游戏自身搜索
+	if cfg.autoSearchBridge ~= false then
+		local bridgeHooks = {}
+		local bridgeDebounce = {}
+		local bridgeIgnore = {}
+
+		local function stripSearchText(text)
+			local value = tostring(text or ""):gsub("<[^>]+>", " ")
+			return trim(value)
+		end
+
+		local function originalForSearch(query)
+			local needle = trim(tostring(query or ""))
+			if needle == "" then
+				return nil
+			end
+			local matches = engine.searchTranslated(needle, false)
+			local contextSource = nil
+			local anySource = nil
+			local exactSource = nil
+			for _, match in ipairs(matches) do
+				local source = stripSearchText(match.source)
+				if source ~= "" then
+					if not anySource then
+						anySource = source
+					end
+					if not contextSource and isBackpackContext(match.inst) then
+						contextSource = source
+					end
+					if match.translation:lower() == needle:lower() then
+						exactSource = source
+						break
+					end
+				end
+			end
+			if exactSource then
+				return exactSource
+			end
+			if contextSource then
+				return contextSource
+			end
+			if anySource then
+				return anySource
+			end
+			local lower = needle:lower()
+			for key, translation in pairs(cache) do
+				if type(key) == "string" and type(translation) == "string" and translation:lower():find(lower, 1, true) then
+					return stripSearchText(key)
+				end
+			end
+			for key, translation in pairs(poolScope) do
+				if type(key) == "string" and type(translation) == "string" and translation:lower():find(lower, 1, true) then
+					return stripSearchText(key)
+				end
+			end
+			return nil
+		end
+
+		local function onSearchBoxChanged(box, force)
+			if not engine.running or engine.paused or cfg.autoSearchBridge == false then
+				return
+			end
+			local expect = bridgeIgnore[box]
+			if expect ~= nil then
+				if tostring(box.Text or "") == expect then
+					return
+				end
+				bridgeIgnore[box] = nil
+			end
+			if (not force and not box:IsFocused()) or searchBoxScore(box) <= 0 then
+				return
+			end
+			local token = {}
+			bridgeDebounce[box] = token
+			task.delay(0.12, function()
+				if bridgeDebounce[box] ~= token or not engine.running or engine.paused then
+					return
+				end
+				bridgeDebounce[box] = nil
+				if not box.Parent then
+					return
+				end
+				if not force and not box:IsFocused() then
+					return
+				end
+				local query = trim(tostring(box.Text or ""))
+				if query == "" then
+					return
+				end
+				local source = originalForSearch(query)
+				if not source or source == query then
+					return
+				end
+				bridgeIgnore[box] = source
+				engine.writing = box
+				pcall(function()
+					box.Text = source
+				end)
+				engine.writing = nil
+			end)
+		end
+
+		local function hookSearchBox(box)
+			if not box:IsA("TextBox") or bridgeHooks[box] then
+				return
+			end
+			if ui.gui and (box == ui.gui or box:IsDescendantOf(ui.gui)) then
+				return
+			end
+			bridgeHooks[box] = true
+			local ok, connection = pcall(function()
+				return box:GetPropertyChangedSignal("Text"):Connect(function()
+					onSearchBoxChanged(box)
+				end)
+			end)
+			if ok and connection then
+				connections[#connections + 1] = connection
+			end
+			local okFocus, focusConnection = pcall(function()
+				return box.FocusLost:Connect(function()
+					onSearchBoxChanged(box, true)
+				end)
+			end)
+			if okFocus and focusConnection then
+				connections[#connections + 1] = focusConnection
+			end
+		end
+
+		local playerGui = localPlayer:FindFirstChild("PlayerGui")
+		if playerGui then
+			for _, descendant in ipairs(playerGui:GetDescendants()) do
+				if descendant:IsA("TextBox") then
+					hookSearchBox(descendant)
+				end
+			end
+			local ok, connection = pcall(function()
+				return playerGui.DescendantAdded:Connect(function(inst)
+					if inst:IsA("TextBox") then
+						hookSearchBox(inst)
+					end
+				end)
+			end)
+			if ok and connection then
+				connections[#connections + 1] = connection
+			end
+		end
 	end
 
 	return engine
@@ -3723,6 +3932,7 @@ elseif AUTO and AUTO.translationFx == false and cfg.fxMode == "shimmer" then
 	cfg.fxMode = "off"
 end
 cfg.translationFlash = autoBool("translationFlash", cfg.translationFlash)
+cfg.autoSearchBridge = autoBool("autoSearchBridge", cfg.autoSearchBridge)
 if AUTO and type(AUTO.completionFx) == "string" and (AUTO.completionFx == "snake" or AUTO.completionFx == "typewriter" or AUTO.completionFx == "fade" or AUTO.completionFx == "off") then
 	cfg.completionFx = AUTO.completionFx
 end
@@ -3783,6 +3993,7 @@ local errorControl = nil
 local previewControl = nil
 local searchInput = nil
 local searchResultControl = nil
+local searchBridgeToggle = nil
 local searchQuery = ""
 local applyingToggle = false
 local lastStatusText = ""
@@ -3976,6 +4187,7 @@ local function syncConfigFromControls()
 	cfg.translationFx = cfg.fxMode ~= "off"
 	cfg.translationFlash = readControlBool(flashToggle, cfg.translationFlash)
 	cfg.completionFx = completionFxFromLabel(readControlString(completionFxDropdown, completionFxLabel(cfg.completionFx)))
+	cfg.autoSearchBridge = readControlBool(searchBridgeToggle, cfg.autoSearchBridge)
 	cfg.adaptive = readControlBool(adaptiveToggle, cfg.adaptive)
 	cfg.includeOtherScripts = readControlBool(otherScriptsToggle, cfg.includeOtherScripts)
 	cfg.includeCoreGui = readControlBool(coreGuiToggle, cfg.includeCoreGui)
@@ -4042,6 +4254,7 @@ local function saveConfig()
 		fxMode = cfg.fxMode,
 		translationFlash = cfg.translationFlash ~= false,
 		completionFx = cfg.completionFx,
+		autoSearchBridge = cfg.autoSearchBridge ~= false,
 		adaptive = cfg.adaptive ~= false,
 		providerProfiles = copyProviderProfiles(cfg.providerProfiles),
 		activeProfile = cfg.activeProfile,
@@ -4130,6 +4343,7 @@ local function buildConfig()
 		translationFx = fxMode ~= "off",
 		translationFlash = cfg.translationFlash ~= false,
 		completionFx = cfg.completionFx,
+		autoSearchBridge = cfg.autoSearchBridge ~= false,
 		adaptive = cfg.adaptive ~= false,
 	}
 end
@@ -4978,6 +5192,15 @@ searchResultControl = SearchTab:Input({
 	Callback = function() end,
 })
 
+searchBridgeToggle = SearchTab:Toggle({
+	Title = "自动转换游戏搜索框",
+	Desc = "在游戏背包搜索框输入译名，自动换成原文再搜索",
+	Value = cfg.autoSearchBridge ~= false,
+	Callback = function(v)
+		cfg.autoSearchBridge = v == true
+	end,
+})
+
 SearchTab:Button({
 	Title = "高亮匹配物品",
 	Icon = "search",
@@ -5034,7 +5257,7 @@ InfoTab:Paragraph({
 })
 InfoTab:Paragraph({
 	Title = "搜索",
-	Desc = "“搜索”页输入翻译后的物品名，可高亮当前已翻译的界面文字；游戏自带背包搜索框时，可把对应原文填入搜索框触发游戏搜索。",
+	Desc = "开启“自动转换游戏搜索框”后，在游戏背包搜索框输入翻译后的物品名，会自动换成原文触发游戏搜索；也可在“搜索”页手动高亮匹配物品或填入搜索框。",
 	Image = "info",
 	TextSize = 14,
 })
