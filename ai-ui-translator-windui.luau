@@ -1,5 +1,5 @@
 -- ai-ui-translator-windui.luau
--- v2.2 · 通用 Roblox 客户端 · 界面翻译（WindUI 版）
+-- v2.3 · 通用 Roblox 客户端 · 界面翻译（WindUI 版）
 --
 -- 界面用 WindUI；引擎基于独立版 / VapeV4 UI 版，额外包含缓存池、可调并发、动效与统计：
 --   * 扫描 PlayerGui +（默认）gethui() 里其他脚本的面板
@@ -20,7 +20,7 @@
 -- 控制对象：getgenv().__AIUITranslatorWindUI
 --   :getEngine().stats / :save() / :stop(true) / :destroy()
 
-local VERSION = "2.2"
+local VERSION = "2.3"
 
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
@@ -2603,29 +2603,29 @@ local function createEngine(cfg, ui)
 			local function add(key)
 				local text = keyText[key] or key
 				text = tostring(text):gsub("%s+", " ")
-				if #text > 36 then
-					text = text:sub(1, 36) .. "…"
+				if #text > 16 then
+					text = text:sub(1, 16) .. "…"
 				end
 				preview[#preview + 1] = text
 			end
 			for _, key in ipairs(hotPending) do
-				if #preview < 3 then
+				if #preview < 2 then
 					add(key)
 				end
 			end
 			for _, key in ipairs(pending) do
-				if #preview < 3 then
+				if #preview < 2 then
 					add(key)
 				end
 			end
 			for _, key in ipairs(singlePending) do
-				if #preview < 3 then
+				if #preview < 2 then
 					add(key)
 				end
 			end
 			for key in pairs(inflightKeys) do
 				total = total + 1
-				if #preview < 3 then
+				if #preview < 2 then
 					add(key)
 				end
 			end
@@ -2636,11 +2636,9 @@ local function createEngine(cfg, ui)
 			return "正在翻译：" .. table.concat(preview, " | ") .. (more > 0 and (" (+" .. more .. ")") or "")
 		end
 
-		local parts = {
-			("已监控 %d 个文本 · 已译缓存 %d 条"):format(trackedCount, engine.stats.translated),
-		}
+		local parts = { ("已监控 %d"):format(trackedCount) }
 		if #hotPending > 0 then
-			parts[#parts + 1] = ("热队列 %d"):format(#hotPending)
+			parts[#parts + 1] = ("热 %d"):format(#hotPending)
 		end
 		if #pending > 0 then
 			parts[#parts + 1] = ("待处理 %d"):format(#pending)
@@ -2652,11 +2650,11 @@ local function createEngine(cfg, ui)
 			parts[#parts + 1] = "已暂停"
 		end
 		local message = table.concat(parts, " · ")
-		if engine.lastError then
-			message = message .. "\n错误：" .. engine.lastError:sub(1, 180)
-		end
 		engine.statusText = redact(message, cfg.apiKey)
 		ui.setStatus(redact(message, cfg.apiKey), engine.lastError ~= nil)
+		if ui.setError then
+			ui.setError(redact(engine.lastError or "无", cfg.apiKey))
+		end
 		local previewText = buildPreview()
 		engine.previewText = previewText
 		if ui.setPreview then
@@ -2666,23 +2664,28 @@ local function createEngine(cfg, ui)
 			local lookups = engine.stats.cacheHits + engine.stats.aiKeys
 			local hitRate = lookups > 0 and math.floor(engine.stats.cacheHits * 100 / lookups + 0.5) or 0
 			local avgMs = engine.stats.requests > 0 and math.floor(engine.stats.totalMs / engine.stats.requests) or 0
-			local statsMessage = ("缓存命中率 %d%%（缓存 %d / AI %d） · 已译缓存 %d · 请求 %d（热 %d / 普通 %d） · 平均 %dms · 并发 %d/%d · 批量 %d · 错误 %d · 重试 %d"):format(
+			local cacheMessage = ("命中率 %d%% · 缓存 %d / AI %d · 已译 %d"):format(
 				hitRate,
 				engine.stats.cacheHits,
 				engine.stats.aiKeys,
-				engine.stats.translated,
+				engine.stats.translated
+			)
+			local requestMessage = ("请求 %d · 热 %d / 普通 %d · 平均 %dms"):format(
 				engine.stats.requests,
 				engine.stats.hotRequests,
 				engine.stats.bulkRequests,
-				avgMs,
+				avgMs
+			)
+			local perfMessage = ("并发 %d/%d · 批量 %d · 错误 %d · 重试 %d · 热命中 %d"):format(
 				adaptive.limit,
 				MAX_CONCURRENT_REQUESTS,
 				adaptive.batch,
 				engine.stats.errors,
-				engine.stats.invalidRetries
+				engine.stats.invalidRetries,
+				engine.stats.hotHits
 			)
-			engine.statsText = statsMessage
-			ui.setStats(redact(statsMessage, cfg.apiKey))
+			engine.statsText = table.concat({ cacheMessage, requestMessage, perfMessage }, " | ")
+			ui.setStats(redact(cacheMessage, cfg.apiKey), redact(requestMessage, cfg.apiKey), redact(perfMessage, cfg.apiKey))
 		end
 	end
 
@@ -2957,7 +2960,10 @@ local function createEngine(cfg, ui)
 			ui.setPreview("未启动")
 		end
 		if ui.setStats then
-			ui.setStats("未启动")
+			ui.setStats("未启动", "未启动", "未启动")
+		end
+		if ui.setError then
+			ui.setError("无")
 		end
 	end
 
@@ -3256,11 +3262,17 @@ local concurrencyInput = nil
 local currentEngine = nil
 local enabledToggle = nil
 local statusControl = nil
-local statsControl = nil
+local cacheStatsControl = nil
+local requestStatsControl = nil
+local perfStatsControl = nil
+local errorControl = nil
 local previewControl = nil
 local applyingToggle = false
 local lastStatusText = ""
-local lastStatsText = ""
+local lastCacheStatsText = ""
+local lastRequestStatsText = ""
+local lastPerfStatsText = ""
+local lastErrorText = ""
 local lastPreviewText = ""
 local lastErrorNotifyAt = 0
 local shutdown
@@ -3313,19 +3325,29 @@ local function setPreview(message)
 	end
 end
 
-local function setStats(message)
+local function setStatsLine(control, message, previous)
 	message = tostring(message or ""):gsub("[\r\n]+", " | ")
-	if #message > 240 then
-		message = message:sub(1, 237) .. "..."
+	if #message > 160 then
+		message = message:sub(1, 157) .. "..."
 	end
-	if message ~= lastStatsText then
-		lastStatsText = message
-		if statsControl then
+	if message ~= previous then
+		if control then
 			pcall(function()
-				statsControl:Set(message)
+				control:Set(message)
 			end)
 		end
 	end
+	return message
+end
+
+local function setStats(cacheMessage, requestMessage, perfMessage)
+	lastCacheStatsText = setStatsLine(cacheStatsControl, cacheMessage, lastCacheStatsText)
+	lastRequestStatsText = setStatsLine(requestStatsControl, requestMessage, lastRequestStatsText)
+	lastPerfStatsText = setStatsLine(perfStatsControl, perfMessage, lastPerfStatsText)
+end
+
+local function setError(message)
+	lastErrorText = setStatsLine(errorControl, message or "无", lastErrorText)
 end
 
 local function stopEngine(restore)
@@ -3550,6 +3572,7 @@ local function startEngine(showSuccess)
 		setStatus = setStatus,
 		setPreview = setPreview,
 		setStats = setStats,
+		setError = setError,
 	})
 	if not engine then
 		return false
@@ -3726,8 +3749,22 @@ previewControl = TranslateTab:Input({
 	Type = "Text",
 	Callback = function() end,
 })
-statsControl = TranslateTab:Input({
-	Title = "翻译统计",
+cacheStatsControl = TranslateTab:Input({
+	Title = "缓存",
+	Placeholder = "—",
+	Value = "—",
+	Type = "Text",
+	Callback = function() end,
+})
+requestStatsControl = TranslateTab:Input({
+	Title = "请求",
+	Placeholder = "—",
+	Value = "—",
+	Type = "Text",
+	Callback = function() end,
+})
+perfStatsControl = TranslateTab:Input({
+	Title = "并发与错误",
 	Placeholder = "—",
 	Value = "—",
 	Type = "Text",
@@ -3737,6 +3774,13 @@ statusControl = TranslateTab:Input({
 	Title = "运行状态",
 	Placeholder = "未启动",
 	Value = "未启动",
+	Type = "Text",
+	Callback = function() end,
+})
+errorControl = TranslateTab:Input({
+	Title = "最近错误",
+	Placeholder = "无",
+	Value = "无",
 	Type = "Text",
 	Callback = function() end,
 })
