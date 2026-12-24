@@ -2742,16 +2742,6 @@ local function createEngine(cfg, ui)
 		end
 	end
 
-	local function isScanContainer(node)
-		return node:IsA("GuiObject")
-			or node:IsA("LayerCollector")
-			or node:IsA("Folder")
-			or node:IsA("Model")
-			or node:IsA("WorldModel")
-			or node:IsA("BasePart")
-			or node:IsA("Attachment")
-	end
-
 	local function ensureLayerSignal(node)
 		if layerSignals[node] then
 			return
@@ -2775,9 +2765,7 @@ local function createEngine(cfg, ui)
 		if node == ui.gui then
 			return
 		end
-		if not isRoot and not isScanContainer(node) then
-			return
-		end
+		-- 不限制中间节点类型：部分游戏把界面挂在 LocalScript / ModuleScript 下
 
 		if node:IsA("ScreenGui") or node:IsA("SurfaceGui") or node:IsA("BillboardGui") then
 			ensureLayerSignal(node)
