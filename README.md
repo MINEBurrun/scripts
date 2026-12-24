@@ -17,11 +17,11 @@ GitHub 仓库：<https://github.com/MINEBurrun/scripts>
 loadstring(game:HttpGet("https://raw.githubusercontent.com/MINEBurrun/scripts/main/ai-ui-translator-windui.luau"))()
 ```
 
-GitHub 仓库里的同名脚本已更新到 v2.5，直接执行上面的 loadstring 即可。
+GitHub 仓库里的同名脚本已更新到 v2.7，直接执行上面的 loadstring 即可。
 
 ## 翻译脚本下一步
 
-- 当前使用 `roblox/scripts/ai-ui-translator-windui.luau`（v2.5）；独立版和 VapeV4 内置模块仍停在 v1.2。
+- 当前使用 `roblox/scripts/ai-ui-translator-windui.luau`（v2.7）；独立版和 VapeV4 内置模块仍停在 v1.2。
 - 缓存池按目标语言分文件（`ai_ui_translator_cache_v3/pool/<语言>.json`），跨服务器/跨游戏复用；服务器缓存按 `游戏名_PlaceId/JobId_语言.json` 命名，不再限制条数。
 - 已加翻译加载动效：等待 AI 返回时在文本上覆盖流动高亮（类似 Telegram），翻译应用后淡出；可在翻译页开关。
 - 已加翻译完成白闪；API Key 可留空以适配本地/云端无鉴权接口，接口页有“填入本地 Hy-MT3 预设”，状态区显示正在翻译预览、缓存命中率和各项统计。
@@ -33,6 +33,8 @@ GitHub 仓库里的同名脚本已更新到 v2.5，直接执行上面的 loadstr
 - v2.3：状态区拆成 正在翻译 / 缓存 / 请求 / 并发与错误 / 运行状态 / 最近错误 六个短字段，避免单行截断。
 - v2.4：缓存池取消条数与文件大小限制，去掉 LRU 裁剪；同一执行器内已加载的池和服务器缓存不重复读盘。
 - v2.5：缓存只按目标语言复用（换模型/接口也能命中），翻译一次直接进热缓存并立即落盘当前游戏；池和服务器缓存都按语言拆成小文件；缓存文件名带游戏名；缓存命中的译文也会闪白；关闭通知弹窗；旧缓存自动清理。
+- v2.6：新增服务商方案，可保存多组服务商/Key/请求地址/模型，下拉选择即切换并在运行时自动重启；接口页按“方案 / 接口 / 语言 / 保存”重排，文案与间距按 de-ai-ui 提纯。
+- v2.7：加入必应免费翻译（免 Key，接口页可直接切换），请求带 Edge User-Agent 并自动重试 429；增强 OpenAI 兼容提示词的 UI 语境、占位符与术语约束；所有服务商仍可共存，默认保持 OpenAI 兼容。
 - 本地离线模型：`/root/models/Hy-MT3/Hy-MT3-1.8B-1.25bit.gguf`（441MB），启动脚本 `/root/llama-cpp/start-hy-mt3.sh`（127.0.0.1:8088，使用编译好的 STQ1_0 版 llama.cpp）。
 - 准备接入 SiliconFlow 的免费专用翻译模型 `tencent/Hunyuan-MT-7B`，需要 API Key，并先实测它的批量/JSON 输出兼容性（暂未接入）。
 - 廉价备用方案：`GLM-5.3-Flash`。
