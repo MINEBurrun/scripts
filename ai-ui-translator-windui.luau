@@ -1010,14 +1010,6 @@ local function getExecutorFunction(name)
 	return rawget(env, name) or rawget(_G, name)
 end
 
-local function deleteExecutorFile(name)
-	local fn = getExecutorFunction("delfile")
-	if type(fn) ~= "function" then
-		return false
-	end
-	return (pcall(fn, name))
-end
-
 local function ensureFolder(path)
 	local fn = getExecutorFunction("makefolder")
 	if type(fn) ~= "function" then
@@ -1160,19 +1152,30 @@ local function getPoolFile(target)
 end
 
 -- 旧版缓存（数字文件夹 / 单文件 / pool.json）直接丢弃；只清理旧目录，不动新目录
+local function isLegacyDirectory(path)
+	local isfolder = getExecutorFunction("isfolder")
+	if type(isfolder) == "function" then
+		local ok, result = pcall(isfolder, path)
+		if ok then
+			return result == true
+		end
+	end
+	local listfiles = getExecutorFunction("listfiles")
+	if type(listfiles) == "function" then
+		local ok, entries = pcall(listfiles, path)
+		return ok and type(entries) == "table"
+	end
+	return false
+end
+
 local function removeLegacyPath(path, depth)
 	if depth > 6 then
 		return
 	end
-	local isfolder = getExecutorFunction("isfolder")
 	local listfiles = getExecutorFunction("listfiles")
 	local delfolder = getExecutorFunction("delfolder")
 	local delfile = getExecutorFunction("delfile")
-	local isDir = false
-	if type(isfolder) == "function" then
-		local ok, result = pcall(isfolder, path)
-		isDir = ok and result == true
-	end
+	local isDir = isLegacyDirectory(path)
 	if isDir then
 		if type(listfiles) == "function" then
 			local ok, entries = pcall(listfiles, path)
