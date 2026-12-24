@@ -17,11 +17,11 @@ GitHub 仓库：<https://github.com/MINEBurrun/scripts>
 loadstring(game:HttpGet("https://raw.githubusercontent.com/MINEBurrun/scripts/main/ai-ui-translator-windui.luau"))()
 ```
 
-GitHub 仓库里的同名脚本已更新到 v2.9，直接执行上面的 loadstring 即可。
+GitHub 仓库里的同名脚本已更新到 v3.0，直接执行上面的 loadstring 即可。
 
 ## 翻译脚本下一步
 
-- 当前使用 `roblox/scripts/ai-ui-translator-windui.luau`（v2.9）；独立版和 VapeV4 内置模块仍停在 v1.2。
+- 当前使用 `roblox/scripts/ai-ui-translator-windui.luau`（v3.0）；独立版和 VapeV4 内置模块仍停在 v1.2。
 - 缓存池按目标语言分文件（`ai_ui_translator_cache_v3/pool/<语言>.json`），跨服务器/跨游戏复用；服务器缓存按 `游戏名_PlaceId/JobId_语言.json` 命名，不再限制条数。
 - 已加翻译加载动效：等待 AI 返回时在文本上覆盖流动高亮（类似 Telegram），翻译应用后淡出；可在翻译页开关。
 - 已加翻译完成白闪；API Key 可留空以适配本地/云端无鉴权接口，接口页有“填入本地 Hy-MT3 预设”，状态区显示正在翻译预览、缓存命中率和各项统计。
