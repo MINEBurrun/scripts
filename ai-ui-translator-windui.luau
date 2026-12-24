@@ -1,5 +1,5 @@
 -- ai-ui-translator-windui.luau
--- v3.0 · 通用 Roblox 客户端 · 界面翻译（WindUI 版）
+-- v3.1 · 通用 Roblox 客户端 · 界面翻译（WindUI 版）
 --
 -- 界面用 WindUI；引擎基于独立版 / VapeV4 UI 版，额外包含缓存池、可调并发、动效与统计：
 --   * 扫描 PlayerGui +（默认）gethui() 里其他脚本的面板
@@ -26,7 +26,7 @@
 -- 控制对象：getgenv().__AIUITranslatorWindUI
 --   :getEngine().stats / :save() / :stop(true) / :destroy()
 
-local VERSION = "3.0"
+local VERSION = "3.1"
 
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
@@ -792,8 +792,9 @@ local function looksUntranslated(key, value, target)
 		-- 完全没有目标语言字符，且大部分英文词原样保留
 		return keyTargetChars == 0 and totalWords >= 2 and keptWords >= math.max(2, math.ceil(totalWords * 0.6))
 	end
-	-- 已翻译了一部分，但仍残留明显的英文原文词（排除品牌/缩写）
-	return keyTargetChars == 0 and keptWords >= 1
+	-- 已经出现目标语言文字时不再整条拒绝：专有名词、鱼名、NPC 名保留英文很常见
+	-- 否则会出现“任务目标包含 Sprout 就整条不翻译”的情况
+	return false
 end
 
 local function translationLooksReasonable(key, value, target)
