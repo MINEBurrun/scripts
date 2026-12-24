@@ -1,57 +1,39 @@
-# scripts
+# Ai2-Deepseek harness
 
-Roblox 脚本与成品 UI 合集。
+Roblox 脚本与 UI 工作区。
 
-## 直接 loadstring 加载
+- `roblox/README.md` — Roblox 项目总览
+- `roblox/scripts/README.md` — 脚本和 AI 界面翻译引擎说明
+- `roblox/scripts/成品/src/` — 各成品游戏脚本源码
+- `roblox/scripts/成品/loadscripts/` — 游戏名 `.txt`（只放 loadstring）
+- `roblox/ui/成品ui/` — 成品 UI
+- `user-scripts/` — 小型用户脚本
 
-WindUI 版 AI 界面翻译（推荐）：
+GitHub 仓库：<https://github.com/MINEBurrun/scripts>
+
+主翻译脚本的 loadstring：
 
 ```lua
 loadstring(game:HttpGet("https://raw.githubusercontent.com/MINEBurrun/scripts/main/ai-ui-translator-windui.luau"))()
 ```
 
-独立面板版 AI 界面翻译：
+GitHub 仓库里的同名脚本已更新到 v2.5，直接执行上面的 loadstring 即可。
 
-```lua
-loadstring(game:HttpGet("https://raw.githubusercontent.com/MINEBurrun/scripts/main/ai-ui-translator.luau"))()
-```
+## 翻译脚本下一步
 
-成品游戏脚本也可以按游戏名文件直接复制。例如体素战争：
-
-```lua
-loadstring(game:HttpGet("https://raw.githubusercontent.com/MINEBurrun/scripts/main/%E6%88%90%E5%93%81/src/voxel-war-silent-aim.luau"))()
-```
-
-需要执行器支持 `loadstring`、`game:HttpGet` 以及 `request` / `http_request` 之一。WindUI 版找不到本地 `WindUI_dist.lua` 时会自动从上游 WindUI 加载。
-
-## 目录
-
-```text
-scripts/
-├── ai-ui-translator-windui.luau
-├── ai-ui-translator.luau
-├── 成品/
-│   ├── src/                所有成品游戏脚本源码
-│   └── loadscripts/        游戏名.txt（仅 loadstring）
-├── 成品ui/                  成品 UI 文件
-├── 工具/                    其他工具脚本
-│   ├── blind-danger.luau
-│   ├── dump-loadstring.luau
-│   ├── luarmor_bypass.luau
-│   ├── luarmor_bypass_v2.luau
-│   └── probe-fire-remote.luau
-└── user-scripts/            小型用户脚本
-```
-
-## AI 界面翻译
-
-- 当前主脚本为 v2.4（`ai-ui-translator-windui.luau`），液态玻璃按 qyin-liquid-glass 重写为覆盖层近似
-- 支持 OpenAI 兼容接口、百度通用翻译、百度大模型翻译
-- 扫描 PlayerGui、CoreGui、gethui 以及 Workspace 中的 SurfaceGui / BillboardGui
-- 缓存版本化 + 跨服通用缓存池（LRU、zstd）；自适应并发/批量；按需扫描
-- 加载动效可切换“扫光 / 液态玻璃”，翻译完成白闪
-- 加载后不会自动开始翻译，需要手动打开“启用翻译”或点“应用并开始”
-- 术语表、扩展占位符保护、单条校验失败重试
-- 配置与翻译缓存只写执行器本地，不包含在仓库里
-
-请不要把包含 API Key 的本地 `ai_ui_translator_config/` 或缓存文件上传到公开仓库。
+- 当前使用 `roblox/scripts/ai-ui-translator-windui.luau`（v2.5）；独立版和 VapeV4 内置模块仍停在 v1.2。
+- 缓存池按目标语言分文件（`ai_ui_translator_cache_v3/pool/<语言>.json`），跨服务器/跨游戏复用；服务器缓存按 `游戏名_PlaceId/JobId_语言.json` 命名，不再限制条数。
+- 已加翻译加载动效：等待 AI 返回时在文本上覆盖流动高亮（类似 Telegram），翻译应用后淡出；可在翻译页开关。
+- 已加翻译完成白闪；API Key 可留空以适配本地/云端无鉴权接口，接口页有“填入本地 Hy-MT3 预设”，状态区显示正在翻译预览、缓存命中率和各项统计。
+- 界面与文案已按 de-ai-ui 重排：单主色、中性色板、分区顺序调整（运行/扫描范围/动效/性能/状态），说明页拆成短段落。
+- v2.0：支持百度通用翻译 / 百度大模型翻译；加载动效可切换“扫光 / 液态玻璃”；完成缓存版本化、自适应调度、按需扫描、扩展占位符、术语表、max_tokens/prompt 缓存、逐条写回、单条重试、TextBox 保护与延迟/重试统计。
+- 脚本加载后只打开面板，不会自动启用翻译；需要手动打开开关或点“应用并开始”。
+- v2.1：液态玻璃动效按 qyin-liquid-glass 重写：晶体通透中心、双层描边边缘、斜向扫光、游动焦散光斑与缓慢流动渐变。
+- v2.2：缓存更激进：保存原文不变的结果、旧命名空间结果回退复用、3 次命中进入热缓存、脏标记 + 5 秒节流落盘。
+- v2.3：状态区拆成 正在翻译 / 缓存 / 请求 / 并发与错误 / 运行状态 / 最近错误 六个短字段，避免单行截断。
+- v2.4：缓存池取消条数与文件大小限制，去掉 LRU 裁剪；同一执行器内已加载的池和服务器缓存不重复读盘。
+- v2.5：缓存只按目标语言复用（换模型/接口也能命中），翻译一次直接进热缓存并立即落盘当前游戏；池和服务器缓存都按语言拆成小文件；缓存文件名带游戏名；缓存命中的译文也会闪白；关闭通知弹窗；旧缓存自动清理。
+- 本地离线模型：`/root/models/Hy-MT3/Hy-MT3-1.8B-1.25bit.gguf`（441MB），启动脚本 `/root/llama-cpp/start-hy-mt3.sh`（127.0.0.1:8088，使用编译好的 STQ1_0 版 llama.cpp）。
+- 准备接入 SiliconFlow 的免费专用翻译模型 `tencent/Hunyuan-MT-7B`，需要 API Key，并先实测它的批量/JSON 输出兼容性（暂未接入）。
+- 廉价备用方案：`GLM-5.3-Flash`。
+- 目录和 loadstring 路径保持不变；已同步到 GitHub。
