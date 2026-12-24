@@ -1,5 +1,5 @@
 -- ai-ui-translator-windui.luau
--- v2.8 · 通用 Roblox 客户端 · 界面翻译（WindUI 版）
+-- v2.9 · 通用 Roblox 客户端 · 界面翻译（WindUI 版）
 --
 -- 界面用 WindUI；引擎基于独立版 / VapeV4 UI 版，额外包含缓存池、可调并发、动效与统计：
 --   * 扫描 PlayerGui +（默认）gethui() 里其他脚本的面板
@@ -16,6 +16,7 @@
 --   * 异常译文检测：超长/自重复/凭空换行直接丢弃，不写入缓存，并清理已有脏缓存
 --   * 完成动效：贪吃蛇逐字替换 / 打字机 / 淡入；配置页按服务商自动显示字段并填入默认地址
 --   * 搜索页：按译名高亮已翻译物品，或把原文填入游戏自带的背包搜索框
+--   * 流畅度：未变化文本跳过归一化、扫描节流 + 分帧、只跟踪可见文本、完成动画并发限制；效果开关即时生效
 -- 用法：执行后 WindUI 窗口里填 API Key（或执行前设置
 -- getgenv().__AIUITranslatorConfig，字段同独立版），点“应用并开始”。
 -- 接口页可保存多个服务商方案（Key、地址、模型），选择即切换；配置写入
@@ -24,7 +25,7 @@
 -- 控制对象：getgenv().__AIUITranslatorWindUI
 --   :getEngine().stats / :save() / :stop(true) / :destroy()
 
-local VERSION = "2.8"
+local VERSION = "2.9"
 
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
@@ -1672,6 +1673,8 @@ local function createEngine(cfg, ui)
 	local prefetchCursor = 0
 	local states = {}
 	local completionAnim = {}
+	local activeCompletionCount = 0
+	local MAX_COMPLETION_ANIMATIONS = 2
 	local connections = {}
 	local trackedCount = 0
 	local scanRoots = {}
@@ -2172,6 +2175,28 @@ local function createEngine(cfg, ui)
 		end)
 	end
 
+	local function isInitiallyVisible(inst)
+		if cfg.onlyVisible == false or cfg.prefetchHidden == true then
+			return true
+		end
+		local p = inst
+		local depth = 0
+		while p and depth < 24 do
+			if p:IsA("GuiObject") and p.Visible == false then
+				return false
+			end
+			if (p:IsA("ScreenGui") or p:IsA("SurfaceGui") or p:IsA("BillboardGui")) and p.Enabled == false then
+				return false
+			end
+			if p:IsA("PlayerGui") or p:IsA("CoreGui") then
+				break
+			end
+			p = p.Parent
+			depth = depth + 1
+		end
+		return true
+	end
+
 	local function addInstance(inst)
 		if not inst:IsA("GuiObject") then
 			return
@@ -2183,6 +2208,9 @@ local function createEngine(cfg, ui)
 			return
 		end
 		if tracked[inst] then
+			return
+		end
+		if not isInitiallyVisible(inst) then
 			return
 		end
 		tracked[inst] = true
@@ -2201,9 +2229,10 @@ local function createEngine(cfg, ui)
 			textSignals[inst] = nil
 			textSignalLast[inst] = nil
 		end
+		completionAnim[inst] = nil
+		states[inst] = nil
 		if tracked[inst] then
 			tracked[inst] = nil
-			states[inst] = nil
 			trackedCount = trackedCount - 1
 		end
 	end
@@ -2395,6 +2424,13 @@ local function createEngine(cfg, ui)
 		if mode == "fade" and not inst.TextTransparency then
 			return false
 		end
+		if mode == "typewriter" and length > 160 then
+			return false
+		end
+		local size = inst.AbsoluteSize
+		if size and (size.X < 1 or size.Y < 1) then
+			return false
+		end
 		return true
 	end
 
@@ -2518,6 +2554,12 @@ local function createEngine(cfg, ui)
 		if completionAnim[inst] then
 			return false
 		end
+		-- 未变化的文本直接跳过，避免每次全量扫描都做占位符归一化
+		local state = states[inst]
+		if state and state.applied == cur then
+			releaseFx(inst, true)
+			return false
+		end
 		local wrote = false
 		local lead, core, tail, oldNorm, oldNums, newNorm, newNums, newColors, newBreaks, newExtras = prepare(cur)
 		if not lead then
@@ -2527,14 +2569,6 @@ local function createEngine(cfg, ui)
 		if isIconLabel(inst, core) then
 			releaseFx(inst, false)
 			return
-		end
-
-		local state = states[inst]
-		if state then
-			if state.applied == cur then
-				releaseFx(inst, true)
-				return
-			end
 		end
 
 		if not state or state.origCore ~= core then
@@ -2585,9 +2619,10 @@ local function createEngine(cfg, ui)
 
 			local newText = lead .. translated .. tail
 			local completionMode = completionModeOf()
-			if newText ~= cur and canAnimateCompletion(inst, newText, completionMode) then
+			if newText ~= cur and activeCompletionCount < MAX_COMPLETION_ANIMATIONS and canAnimateCompletion(inst, newText, completionMode) then
 				local token = {}
 				completionAnim[inst] = token
+				activeCompletionCount = activeCompletionCount + 1
 				state.orig = cur
 				state.applied = newText
 				state.appliedTrans = translated
@@ -2596,11 +2631,12 @@ local function createEngine(cfg, ui)
 					engine.stats.cacheHits = engine.stats.cacheHits + 1
 				end
 				task.spawn(function()
-					local completed = runCompletionAnimation(inst, prop, lead, translated, tail, newText, token, completionMode)
+					local okRun, completed = pcall(runCompletionAnimation, inst, prop, lead, translated, tail, newText, token, completionMode)
+					activeCompletionCount = math.max(0, activeCompletionCount - 1)
 					if completionAnim[inst] == token then
 						completionAnim[inst] = nil
 					end
-					if not completed then
+					if not okRun or not completed then
 						return
 					end
 				end)
@@ -2765,6 +2801,7 @@ local function createEngine(cfg, ui)
 		if node == ui.gui then
 			return
 		end
+		budget.nodes = (budget.nodes or 0) + 1
 		-- 不限制中间节点类型：部分游戏把界面挂在 LocalScript / ModuleScript 下
 
 		if node:IsA("ScreenGui") or node:IsA("SurfaceGui") or node:IsA("BillboardGui") then
@@ -2804,13 +2841,23 @@ local function createEngine(cfg, ui)
 			end
 		end
 
+		if budget.nodes >= 400 or os.clock() - budget.started >= 0.004 then
+			budget.nodes = 0
+			budget.writes = 0
+			budget.started = os.clock()
+			task.wait()
+			if not engine.running or engine.paused then
+				return
+			end
+		end
+
 		for _, child in ipairs(node:GetChildren()) do
 			scanNode(child, budget, false)
 		end
 	end
 
 	local function scanOnce()
-		local budget = { writes = 0, started = os.clock() }
+		local budget = { nodes = 0, writes = 0, started = os.clock() }
 		for _, root in ipairs(scanRoots) do
 			if not engine.running or engine.paused then
 				break
@@ -2819,8 +2866,8 @@ local function createEngine(cfg, ui)
 		end
 	end
 
-	local PREFETCH_QUEUE_LIMIT = 8
-	local PREFETCH_CHECK_LIMIT = 600
+	local PREFETCH_QUEUE_LIMIT = 4
+	local PREFETCH_CHECK_LIMIT = 150
 
 	local function prefetchOnce()
 		if not engine.running or engine.paused or cfg.prefetchHidden ~= true then
@@ -2865,7 +2912,7 @@ local function createEngine(cfg, ui)
 
 	local function prefetchLoop()
 		while engine.running do
-			task.wait(2)
+			task.wait(5)
 			if engine.running and not engine.paused and cfg.prefetchHidden then
 				local ok, err = pcall(prefetchOnce)
 				if not ok then
@@ -3026,13 +3073,16 @@ local function createEngine(cfg, ui)
 
 	local function scanLoop()
 		local lastSweep = 0
-		local sweepInterval = math.max(2, cfg.pollInterval * 10)
+		local lastScanAt = 0
+		local MIN_SCAN_INTERVAL = 0.35
+		local sweepInterval = math.max(5, cfg.pollInterval * 20)
 		while engine.running do
 			if not engine.paused then
 				local now = os.clock()
-				if engine.wakeScan or now - lastSweep >= sweepInterval then
+				if (engine.wakeScan or now - lastSweep >= sweepInterval) and now - lastScanAt >= MIN_SCAN_INTERVAL then
 					engine.wakeScan = false
 					lastSweep = now
+					lastScanAt = now
 					local ok, err = pcall(scanOnce)
 					if not ok then
 						reportError("扫描出错：" .. tostring(err))
@@ -3040,14 +3090,7 @@ local function createEngine(cfg, ui)
 					refreshStatus()
 				end
 			end
-			local waited = 0
-			while engine.running and waited < 0.5 do
-				if engine.wakeScan and not engine.paused then
-					break
-				end
-				task.wait(0.05)
-				waited = waited + 0.05
-			end
+			task.wait(0.05)
 		end
 	end
 
@@ -3252,6 +3295,7 @@ local function createEngine(cfg, ui)
 			activeCompletion[inst] = true
 		end
 		completionAnim = {}
+		activeCompletionCount = 0
 		if restore then
 			restoreTexts(activeCompletion)
 		end
@@ -3335,6 +3379,25 @@ local function createEngine(cfg, ui)
 	-- 暴露只读统计给脚本调用
 	engine.getStats = function()
 		return engine.stats
+	end
+
+	-- 效果开关即时生效，不必停止再启动翻译
+	function engine.setEffectOptions(options)
+		if type(options) ~= "table" then
+			return
+		end
+		if options.fxMode ~= nil then
+			cfg.fxMode = options.fxMode
+		end
+		if options.translationFx ~= nil then
+			cfg.translationFx = options.translationFx == true
+		end
+		if options.translationFlash ~= nil then
+			cfg.translationFlash = options.translationFlash == true
+		end
+		if options.completionFx ~= nil then
+			cfg.completionFx = options.completionFx
+		end
 	end
 
 	-- 在已翻译的界面文字里搜索译文；可同时高亮匹配项
@@ -4085,6 +4148,18 @@ local function stopEngine(restore)
 	end
 end
 
+local function syncEffectOptionsToEngine()
+	if not currentEngine or type(currentEngine.setEffectOptions) ~= "function" then
+		return
+	end
+	currentEngine.setEffectOptions({
+		fxMode = cfg.fxMode,
+		translationFx = cfg.fxMode ~= "off",
+		translationFlash = cfg.translationFlash ~= false,
+		completionFx = cfg.completionFx,
+	})
+end
+
 local function readControlBool(control, fallback)
 	if control and control.Value ~= nil then
 		return control.Value == true
@@ -4576,6 +4651,7 @@ fxModeDropdown = TranslateTab:Dropdown({
 	Callback = function(v)
 		cfg.fxMode = fxModeFromLabel(tostring(v or "扫光"))
 		cfg.translationFx = cfg.fxMode ~= "off"
+		syncEffectOptionsToEngine()
 	end,
 })
 
@@ -4585,6 +4661,7 @@ flashToggle = TranslateTab:Toggle({
 	Value = cfg.translationFlash ~= false,
 	Callback = function(v)
 		cfg.translationFlash = v == true
+		syncEffectOptionsToEngine()
 	end,
 })
 
@@ -4596,6 +4673,7 @@ completionFxDropdown = TranslateTab:Dropdown({
 	Multi = false,
 	Callback = function(v)
 		cfg.completionFx = completionFxFromLabel(tostring(v or "贪吃蛇"))
+		syncEffectOptionsToEngine()
 	end,
 })
 
