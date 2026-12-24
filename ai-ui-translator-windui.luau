@@ -2831,8 +2831,8 @@ local function createEngine(cfg, ui)
 					budget.writes = budget.writes + 1
 					if budget.writes >= WRITE_CHUNK or os.clock() - budget.started >= 0.004 then
 						budget.writes = 0
-						budget.started = os.clock()
 						task.wait()
+						budget.started = os.clock()
 						if not engine.running or engine.paused then
 							return
 						end
@@ -2844,8 +2844,8 @@ local function createEngine(cfg, ui)
 		if budget.nodes >= 400 or os.clock() - budget.started >= 0.004 then
 			budget.nodes = 0
 			budget.writes = 0
-			budget.started = os.clock()
 			task.wait()
+			budget.started = os.clock()
 			if not engine.running or engine.paused then
 				return
 			end
