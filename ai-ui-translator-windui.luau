@@ -1,5 +1,5 @@
 -- ai-ui-translator-windui.luau
--- v2.5 · 通用 Roblox 客户端 · 界面翻译（WindUI 版）
+-- v2.7 · 通用 Roblox 客户端 · 界面翻译（WindUI 版）
 --
 -- 界面用 WindUI；引擎基于独立版 / VapeV4 UI 版，额外包含缓存池、可调并发、动效与统计：
 --   * 扫描 PlayerGui +（默认）gethui() 里其他脚本的面板
@@ -10,17 +10,18 @@
 --   * 翻译完成白闪；API Key 可留空（适配本地/云端 Hy-MT3 等无鉴权接口）
 --   * 运行统计：缓存命中率、正在翻译文本预览
 --   * AI 并发数可调（默认 3，范围 1–8）、隐藏界面跳过、写回分批
---   * 支持 OpenAI 兼容接口、百度通用翻译、百度大模型翻译
+--   * 支持 OpenAI 兼容接口、百度通用翻译、百度大模型翻译、必应免费翻译；服务商方案一键切换
 --   * 缓存版本化、自适应调度、按需扫描、扩展占位符、术语表、JSON 约束、逐条写回、失败重试
 --   * 缓存：按目标语言复用，翻译一次直接进热缓存并立即落盘当前游戏；命中结果也闪白
 -- 用法：执行后 WindUI 窗口里填 API Key（或执行前设置
 -- getgenv().__AIUITranslatorConfig，字段同独立版），点“应用并开始”。
--- 接口页可选择目标语言，并“保存配置”（含 API Key）到执行器工作目录的
+-- 接口页可保存多个服务商方案（Key、地址、模型），选择即切换；配置写入
 -- ai_ui_translator_config/config.json；下次执行自动载入（zstd 压缩）。
+-- 默认保持 OpenAI 兼容；必应免费翻译免 Key，可在接口页一键切换；目标语言自动映射为必应语言码。
 -- 控制对象：getgenv().__AIUITranslatorWindUI
 --   :getEngine().stats / :save() / :stop(true) / :destroy()
 
-local VERSION = "2.5"
+local VERSION = "2.7"
 
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
@@ -597,6 +598,36 @@ local function targetToBaiduCode(target)
 	return map[t] or map[tostring(target or "")]
 end
 
+-- 必应免费翻译（Edge 免 token 端点）目标语言码
+local function targetToBingCode(target)
+	local t = tostring(target or ""):lower()
+	local map = {
+		["简体中文"] = "zh-Hans", ["中文"] = "zh-Hans", ["zh"] = "zh-Hans",
+		["zh-cn"] = "zh-Hans", ["zh-hans"] = "zh-Hans", ["chinese"] = "zh-Hans",
+		["简体"] = "zh-Hans", ["简中"] = "zh-Hans",
+		["繁體中文"] = "zh-Hant", ["繁体中文"] = "zh-Hant", ["繁體"] = "zh-Hant",
+		["繁体"] = "zh-Hant", ["cht"] = "zh-Hant",
+		["zh-tw"] = "zh-Hant", ["zh-hant"] = "zh-Hant", ["zh-hk"] = "zh-Hant",
+		["english"] = "en", ["en"] = "en", ["英语"] = "en", ["英文"] = "en",
+		["日本語"] = "ja", ["日语"] = "ja", ["日文"] = "ja", ["japanese"] = "ja", ["jp"] = "ja",
+		["한국어"] = "ko", ["韩语"] = "ko", ["韓語"] = "ko", ["korean"] = "ko", ["kor"] = "ko",
+		["русский"] = "ru", ["俄语"] = "ru", ["russian"] = "ru", ["ru"] = "ru",
+		["español"] = "es", ["spanish"] = "es", ["西班牙语"] = "es", ["spa"] = "es", ["es"] = "es",
+		["français"] = "fr", ["french"] = "fr", ["法语"] = "fr", ["fra"] = "fr", ["fr"] = "fr",
+		["deutsch"] = "de", ["german"] = "de", ["德语"] = "de", ["de"] = "de",
+		["português"] = "pt", ["portuguese"] = "pt", ["葡萄牙语"] = "pt", ["pt"] = "pt",
+		["ไทย"] = "th", ["thai"] = "th", ["泰语"] = "th", ["th"] = "th",
+		["tiếng việt"] = "vi", ["vietnamese"] = "vi", ["越南语"] = "vi", ["vie"] = "vi", ["vi"] = "vi",
+		["العربية"] = "ar", ["arabic"] = "ar", ["阿拉伯语"] = "ar", ["ara"] = "ar", ["ar"] = "ar",
+		["türkçe"] = "tr", ["turkish"] = "tr", ["土耳其语"] = "tr", ["tr"] = "tr",
+		["italiano"] = "it", ["italian"] = "it", ["意大利语"] = "it", ["it"] = "it",
+	}
+	return map[t] or map[tostring(target or "")]
+end
+
+local BING_ENDPOINT = "https://edge.microsoft.com/translate/translatetext"
+local BING_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
+
 local function isLocalEndpoint(endpoint)
 	return type(endpoint) == "string" and endpoint:match("^https?://(127%.0%.0%.1|localhost|%[::1%])(:%d+)?[/]?") ~= nil
 end
@@ -606,6 +637,8 @@ local function providerDefaults(provider)
 		return "https://fanyi-api.baidu.com/api/trans/vip/translate"
 	elseif provider == "baidu_llm" then
 		return "https://fanyi-api.baidu.com/ait/api/aiTextTranslate"
+	elseif provider == "bing" then
+		return BING_ENDPOINT
 	end
 	return "https://api.deepseek.com/chat/completions"
 end
@@ -628,7 +661,7 @@ local function glossaryPromptLines(cfg, arrayJson)
 	if #lines == 0 then
 		return nil
 	end
-	return "Use these term translations consistently: " .. table.concat(lines, "; ")
+	return "UI glossary; use these exact translations whenever the source term appears: " .. table.concat(lines, "; ")
 end
 
 local function validatePairs(keys, resolver)
@@ -648,10 +681,11 @@ end
 local function translateOpenAI(providers, cfg, keys)
 	local arrayJson = HttpService:JSONEncode(keys)
 	local systemPrompt = table.concat({
-		"You translate Roblox UI text into " .. cfg.target .. ".",
-		"Input: a JSON array of strings. Output: a JSON array of translations only, same order and length.",
-		"Preserve placeholders like {n1}, {cA}, {bA}, Roblox rich text tags, line breaks, URLs, numbers and names exactly as written.",
-		"Return text that is already in " .. cfg.target .. " and player names unchanged. Keep UI wording short and natural.",
+		"You localize Roblox game UI into " .. cfg.target .. ".",
+		"Input is a JSON array of UI strings. Return only a valid JSON array of translated strings with the same order and length. Do not merge, split, or omit items. No markdown, keys, notes, or extra text.",
+		"Translate the meaning, not word by word. Use concise, natural game UI wording and standard menu/settings terminology. Keep terminology consistent across the batch. Short labels usually name buttons or menu items, not media playback.",
+		"Keep placeholders such as {n1}, {cA}, {bA}, Roblox rich text tags, line breaks, URLs, emails, numbers, times, percentages, and player names exactly as written. Do not add punctuation.",
+		"Return strings already in " .. cfg.target .. ", proper names, and player names unchanged. Mirror ALL CAPS style when the target language uses letter case.",
 	}, "\n")
 	local glossaryLine = glossaryPromptLines(cfg, arrayJson)
 	if glossaryLine then
@@ -950,9 +984,163 @@ local function translateBaidu(providers, cfg, keys)
 	return result, nil, bad
 end
 
+-- ───────────────────────── 必应免费翻译 ─────────────────────────
+-- 免 token 端点；必须带桌面 Edge 的 User-Agent，否则会返回 400
+-- POST https://edge.microsoft.com/translate/translatetext?api-version=3.0&to=zh-Hans
+-- 请求体为 JSON 字符串数组；响应为等长数组，取 translations[1].text。
+
+local function bingCodeForTarget(target)
+	local mapped = targetToBingCode(target)
+	if mapped then
+		return mapped
+	end
+	local custom = trim(target)
+	if custom:match("^[A-Za-z][A-Za-z0-9_%-]*$") then
+		return custom
+	end
+	return nil
+end
+
+local function bingEndpoint(cfg, toCode)
+	local ep = trim((cfg and cfg.endpoint) or "")
+	if ep == "" or not ep:find("translatetext", 1, true) then
+		ep = BING_ENDPOINT
+	end
+	local base = ep:match("^([^?#]+)") or ep
+	return base .. "?api-version=3.0&to=" .. HttpService:UrlEncode(toCode)
+end
+
+local function translateBingRequest(providers, cfg, chunk, toCode)
+	local url = bingEndpoint(cfg, toCode)
+	local body = HttpService:JSONEncode(chunk)
+	local headers = {
+		["Content-Type"] = "application/json",
+		["Accept"] = "application/json",
+		["User-Agent"] = BING_USER_AGENT,
+	}
+	local response = nil
+	for attempt = 1, 3 do
+		local okCall, first = pcall(httpPost, providers, url, headers, body)
+		if not okCall then
+			return nil, "必应请求失败：" .. tostring(first)
+		end
+		response = first
+		if type(response) ~= "table" or not response.ok then
+			return nil, (type(response) == "table" and response.error) or "HTTP 请求失败"
+		end
+		if response.status == 429 and attempt < 3 then
+			task.wait(1.2 * attempt)
+		else
+			break
+		end
+	end
+
+	if response.status ~= 0 and (response.status < 200 or response.status >= 300) then
+		local hint = ""
+		if response.status == 400 then
+			hint = "（请求参数或文本过长）"
+		elseif response.status == 403 then
+			hint = "（被必应暂时拒绝，稍后再试）"
+		elseif response.status == 429 then
+			hint = "（请求太频繁，已自动重试仍被限流）"
+		end
+		return nil, ("必应 HTTP %d%s：%s"):format(response.status, hint, tostring(response.body or ""):sub(1, 200))
+	end
+
+	local okDecode, data = pcall(HttpService.JSONDecode, HttpService, response.body)
+	if not okDecode or type(data) ~= "table" then
+		return nil, "必应返回不是 JSON：" .. tostring(response.body or ""):sub(1, 160)
+	end
+	if #data ~= #chunk then
+		return nil, "必应返回条数与请求不一致"
+	end
+
+	local dsts = {}
+	for i = 1, #chunk do
+		local item = data[i]
+		local text = nil
+		if type(item) == "table" then
+			if type(item.translations) == "table" and type(item.translations[1]) == "table" then
+				text = item.translations[1].text
+			elseif type(item.text) == "string" then
+				text = item.text
+			end
+		end
+		if type(text) ~= "string" then
+			return nil, "必应返回缺少 translations[1].text"
+		end
+		dsts[i] = text
+	end
+	return dsts
+end
+
+local function translateBing(providers, cfg, keys)
+	local toCode = bingCodeForTarget(cfg.target)
+	if not toCode then
+		return nil, "必应翻译不支持目标语言：" .. tostring(cfg.target)
+	end
+
+	local result = {}
+	local cursor = 1
+	while cursor <= #keys do
+		local chunk = {}
+		local chunkMeta = {}
+		local size = 0
+		while cursor <= #keys do
+			local text = tostring(keys[cursor] or "")
+			if #chunk > 0 and (#chunk >= 50 or size + #text > 3500) then
+				break
+			end
+			-- 富文本标签换成 ⟦n⟧，避免必应改掉标签属性里的引号或大小写
+			local tags = {}
+			local protected = text:gsub("<[^>]+>", function(tag)
+				tags[#tags + 1] = tag
+				return "⟦" .. (#tags - 1) .. "⟧"
+			end)
+			chunk[#chunk + 1] = protected
+			chunkMeta[#chunk] = { tags = tags }
+			size = size + #text
+			cursor = cursor + 1
+		end
+		if #chunk == 0 then
+			break
+		end
+		local dsts, err = translateBingRequest(providers, cfg, chunk, toCode)
+		if not dsts then
+			return nil, err
+		end
+		if #dsts ~= #chunk then
+			return nil, "必应返回条数与请求不一致"
+		end
+		local firstKey = cursor - #chunk
+		for j, dst in ipairs(dsts) do
+			local meta = chunkMeta[j]
+			local restored = dst
+			if meta then
+				for ti, tag in ipairs(meta.tags) do
+					restored = restored:gsub("⟦" .. (ti - 1) .. "⟧", function()
+						return tag
+					end)
+				end
+			end
+			local key = keys[firstKey + j - 1]
+			if key ~= nil then
+				result[key] = restored
+			end
+		end
+	end
+
+	local checked, bad = validatePairs(keys, function(_, key)
+		return result[key]
+	end)
+	return checked, nil, bad
+end
+
 local function translateBatch(providers, cfg, keys)
 	if cfg.provider == "baidu" or cfg.provider == "baidu_llm" then
 		return translateBaidu(providers, cfg, keys)
+	elseif cfg.provider == "bing" then
+		return translateBing(providers, cfg, keys)
 	end
 	return translateOpenAI(providers, cfg, keys)
 end
@@ -1419,7 +1607,7 @@ local function createEngine(cfg, ui)
 	local HOT_BATCH_MAX = 4
 	local HOT_MAX_CHARS = 1500
 	local adaptive = {
-		limit = cfg.adaptive == false and MAX_CONCURRENT_REQUESTS or math.min(MAX_CONCURRENT_REQUESTS, (cfg.provider == "openai" and 2 or 1)),
+		limit = cfg.adaptive == false and MAX_CONCURRENT_REQUESTS or math.min(MAX_CONCURRENT_REQUESTS, ((cfg.provider == "openai" or cfg.provider == "bing") and 2 or 1)),
 		batch = clampNumber(cfg.maxBatch, 32, 1, 60),
 		streak = 0,
 	}
@@ -2977,10 +3165,56 @@ local function loadSavedConfig()
 	return nil
 end
 
+local function sanitizeProfileName(value)
+	local s = tostring(value or "")
+	s = s:gsub("[\r\n\t]+", " ")
+	s = trim(s)
+	if #s > 40 then
+		local cut = 40
+		while cut > 1 do
+			local nextByte = string.byte(s, cut + 1)
+			if nextByte == nil or nextByte < 128 or nextByte >= 192 then
+				break
+			end
+			cut = cut - 1
+		end
+		s = s:sub(1, cut)
+	end
+	return s
+end
+
+local function parseProviderProfiles(raw)
+	local result = {}
+	if type(raw) ~= "table" then
+		return result
+	end
+	for name, profile in pairs(raw) do
+		if type(name) == "string" and type(profile) == "table" then
+			local cleanName = sanitizeProfileName(name)
+			if cleanName ~= "" then
+				local provider = profile.provider
+				if provider ~= "baidu" and provider ~= "baidu_llm" and provider ~= "bing" then
+					provider = "openai"
+				end
+				result[cleanName] = {
+					provider = provider,
+					endpoint = type(profile.endpoint) == "string" and trim(profile.endpoint) or "",
+					model = type(profile.model) == "string" and trim(profile.model) or "",
+					apiKey = type(profile.apiKey) == "string" and trim(profile.apiKey) or "",
+					baiduAppId = type(profile.baiduAppId) == "string" and trim(profile.baiduAppId) or "",
+				}
+			end
+		end
+	end
+	return result
+end
+
 local cfg = {
 	apiKey = "",
 	provider = "openai",
 	baiduAppId = "",
+	providerProfiles = {},
+	activeProfile = "",
 	target = "简体中文",
 	customTarget = "",
 	endpoint = "https://api.deepseek.com/chat/completions",
@@ -3059,11 +3293,20 @@ if savedConfig then
 	if type(savedConfig.translationFlash) == "boolean" then
 		cfg.translationFlash = savedConfig.translationFlash
 	end
-	if type(savedConfig.provider) == "string" and (savedConfig.provider == "openai" or savedConfig.provider == "baidu" or savedConfig.provider == "baidu_llm") then
+	if type(savedConfig.provider) == "string" and (savedConfig.provider == "openai" or savedConfig.provider == "baidu" or savedConfig.provider == "baidu_llm" or savedConfig.provider == "bing") then
 		cfg.provider = savedConfig.provider
 	end
 	if type(savedConfig.baiduAppId) == "string" then
 		cfg.baiduAppId = savedConfig.baiduAppId
+	end
+	if savedConfig.providerProfiles ~= nil then
+		cfg.providerProfiles = parseProviderProfiles(savedConfig.providerProfiles)
+	end
+	if type(savedConfig.activeProfile) == "string" then
+		cfg.activeProfile = sanitizeProfileName(savedConfig.activeProfile)
+	end
+	if cfg.activeProfile ~= "" and cfg.providerProfiles[cfg.activeProfile] == nil then
+		cfg.activeProfile = ""
 	end
 	if type(savedConfig.glossaryText) == "string" then
 		cfg.glossaryText = savedConfig.glossaryText
@@ -3107,6 +3350,13 @@ end
 cfg.translationFlash = autoBool("translationFlash", cfg.translationFlash)
 cfg.adaptive = autoBool("adaptive", cfg.adaptive)
 cfg.glossaryText = autoString("glossaryText", cfg.glossaryText)
+if AUTO and type(AUTO.providerProfiles) == "table" then
+	cfg.providerProfiles = parseProviderProfiles(AUTO.providerProfiles)
+	cfg.activeProfile = sanitizeProfileName(autoString("activeProfile", cfg.activeProfile))
+	if cfg.activeProfile ~= "" and cfg.providerProfiles[cfg.activeProfile] == nil then
+		cfg.activeProfile = ""
+	end
+end
 if AUTO and type(AUTO.onlyGuiNames) == "table" then
 	local parts = {}
 	for _, name in ipairs(AUTO.onlyGuiNames) do
@@ -3125,6 +3375,14 @@ local endpointInput = nil
 local modelInput = nil
 local providerDropdown = nil
 local baiduAppIdInput = nil
+local profileDropdown = nil
+local profileNameInput = nil
+local selectedProfile = ""
+local applyingProfile = false
+local refreshProviderProfiles = nil
+local applyProviderProfile = nil
+local saveProviderProfile = nil
+local deleteProviderProfile = nil
 local glossaryInput = nil
 local scopeInput = nil
 local prefetchToggle = nil
@@ -3248,6 +3506,8 @@ local function providerFromLabel(label)
 		return "baidu"
 	elseif label == "百度大模型翻译" then
 		return "baidu_llm"
+	elseif label == "必应免费翻译" then
+		return "bing"
 	end
 	return "openai"
 end
@@ -3257,6 +3517,8 @@ local function providerLabel(provider)
 		return "百度通用翻译"
 	elseif provider == "baidu_llm" then
 		return "百度大模型翻译"
+	elseif provider == "bing" then
+		return "必应免费翻译"
 	end
 	return "OpenAI 兼容"
 end
@@ -3312,11 +3574,30 @@ local function effectiveTarget()
 	return chosen
 end
 
+local function copyProviderProfiles(source)
+	local result = {}
+	if type(source) ~= "table" then
+		return result
+	end
+	for name, profile in pairs(source) do
+		if type(name) == "string" and type(profile) == "table" then
+			result[name] = {
+				provider = profile.provider or "openai",
+				endpoint = tostring(profile.endpoint or ""),
+				model = tostring(profile.model or ""),
+				apiKey = tostring(profile.apiKey or ""),
+				baiduAppId = tostring(profile.baiduAppId or ""),
+			}
+		end
+	end
+	return result
+end
+
 local function saveConfig()
 	syncConfigFromControls()
 	ensureFolder(CONFIG_FOLDER)
 	local data = {
-		configVersion = 2,
+		configVersion = 3,
 		apiKey = trim(cfg.apiKey),
 		provider = cfg.provider,
 		baiduAppId = trim(cfg.baiduAppId),
@@ -3340,8 +3621,10 @@ local function saveConfig()
 		fxMode = cfg.fxMode,
 		translationFlash = cfg.translationFlash ~= false,
 		adaptive = cfg.adaptive ~= false,
+		providerProfiles = copyProviderProfiles(cfg.providerProfiles),
+		activeProfile = cfg.activeProfile,
 	}
-	local encoded = encodeServerSnapshot(data)
+	local encoded = encodeCacheContent(data)
 	if type(encoded) ~= "string" then
 		setStatus("配置编码失败", true)
 		notify("保存失败", "配置编码失败", "alert-circle", 3)
@@ -3377,13 +3660,15 @@ end
 local function buildConfig()
 	syncConfigFromControls()
 	local target = effectiveTarget()
-	local model = trim(cfg.model)
-	if model == "" then
-		model = "deepseek-chat"
-	end
 	local provider = cfg.provider
-	if provider ~= "baidu" and provider ~= "baidu_llm" then
+	if provider ~= "baidu" and provider ~= "baidu_llm" and provider ~= "bing" then
 		provider = "openai"
+	end
+	local model = trim(cfg.model)
+	if provider == "openai" and model == "" then
+		model = "deepseek-chat"
+	elseif provider == "bing" then
+		model = ""
 	end
 	local fxMode = cfg.fxMode
 	if fxMode ~= "glass" and fxMode ~= "off" then
@@ -3392,6 +3677,10 @@ local function buildConfig()
 	local endpoint = trim(cfg.endpoint)
 	if provider == "openai" then
 		endpoint = normalizeEndpoint(endpoint)
+	elseif provider == "bing" then
+		if endpoint == "" or not endpoint:find("translatetext", 1, true) then
+			endpoint = providerDefaults("bing")
+		end
 	elseif endpoint == "" then
 		endpoint = providerDefaults(provider)
 	end
@@ -3429,7 +3718,7 @@ local function startEngine(showSuccess)
 		notify("无法启动", "接口地址需以 http:// 或 https:// 开头", "alert-circle", 3)
 		return false
 	end
-	if config.provider ~= "openai" then
+	if config.provider == "baidu" or config.provider == "baidu_llm" then
 		if trim(config.baiduAppId) == "" or trim(config.apiKey) == "" then
 			setStatus("百度翻译需要 APP ID 与密钥/API Key", true)
 			notify("无法启动", "请填写百度 APP ID 和密钥/API Key", "alert-circle", 3)
@@ -3487,7 +3776,7 @@ TranslateTab:Section({ Title = "运行" })
 
 enabledToggle = TranslateTab:Toggle({
 	Title = "启用翻译",
-	Desc = "关闭时停止并还原已改文字",
+	Desc = "关闭时停止并还原",
 	Value = false,
 	Icon = "check",
 	Callback = function(v)
@@ -3510,7 +3799,7 @@ enabledToggle = TranslateTab:Toggle({
 })
 
 TranslateTab:Button({
-	Title = "停止并还原文字",
+	Title = "停止并还原",
 	Icon = "shredder",
 	Justify = "Center",
 	Color = Colors.Danger,
@@ -3519,11 +3808,11 @@ TranslateTab:Button({
 	end,
 })
 
-TranslateTab:Section({ Title = "扫描范围" })
+TranslateTab:Section({ Title = "扫描" })
 
 otherScriptsToggle = TranslateTab:Toggle({
 	Title = "其他脚本界面",
-	Desc = "扫描 gethui 中的脚本面板",
+	Desc = "gethui 里的脚本面板",
 	Value = cfg.includeOtherScripts,
 	Callback = function(v)
 		cfg.includeOtherScripts = v == true
@@ -3532,7 +3821,7 @@ otherScriptsToggle = TranslateTab:Toggle({
 
 coreGuiToggle = TranslateTab:Toggle({
 	Title = "CoreGui",
-	Desc = "包含 Roblox 系统界面与聊天",
+	Desc = "Roblox 系统界面与聊天",
 	Value = cfg.includeCoreGui,
 	Callback = function(v)
 		cfg.includeCoreGui = v == true
@@ -3541,7 +3830,7 @@ coreGuiToggle = TranslateTab:Toggle({
 
 worldGuiToggle = TranslateTab:Toggle({
 	Title = "场景文字",
-	Desc = "SurfaceGui 与 BillboardGui 上的文字",
+	Desc = "SurfaceGui 与 BillboardGui 文字",
 	Value = cfg.includeWorldGui,
 	Callback = function(v)
 		cfg.includeWorldGui = v == true
@@ -3574,7 +3863,7 @@ fxModeDropdown = TranslateTab:Dropdown({
 
 flashToggle = TranslateTab:Toggle({
 	Title = "完成白闪",
-	Desc = "新译文写入后短暂白闪",
+	Desc = "新译文和缓存命中都会闪白",
 	Value = cfg.translationFlash ~= false,
 	Callback = function(v)
 		cfg.translationFlash = v == true
@@ -3585,7 +3874,7 @@ TranslateTab:Section({ Title = "性能" })
 
 concurrencyInput = TranslateTab:Input({
 	Title = "并发请求",
-	Desc = "总并发上限，1–8；普通批量最多 N-1 路",
+	Desc = "1–8；普通批量保留一路给热队列",
 	Placeholder = "3",
 	Value = tostring(math.floor(cfg.concurrency)),
 	Type = "Text",
@@ -3596,7 +3885,7 @@ concurrencyInput = TranslateTab:Input({
 
 adaptiveToggle = TranslateTab:Toggle({
 	Title = "自适应调度",
-	Desc = "根据请求耗时自动调整并发与批量",
+	Desc = "按耗时自动调整并发与批量",
 	Value = cfg.adaptive ~= false,
 	Callback = function(v)
 		cfg.adaptive = v == true
@@ -3605,7 +3894,7 @@ adaptiveToggle = TranslateTab:Toggle({
 
 prefetchToggle = TranslateTab:Toggle({
 	Title = "预翻译隐藏界面",
-	Desc = "空闲时翻译已启用界面的隐藏文字，会增加请求量",
+	Desc = "空闲时预翻译隐藏文字，额外消耗额度",
 	Value = cfg.prefetchHidden,
 	Callback = function(v)
 		cfg.prefetchHidden = v == true
@@ -3656,28 +3945,102 @@ errorControl = TranslateTab:Input({
 	Callback = function() end,
 })
 
+-- 初始方案列表与选中项
+local initialProfileNames = {}
+for name in pairs(cfg.providerProfiles) do
+	initialProfileNames[#initialProfileNames + 1] = name
+end
+table.sort(initialProfileNames)
+selectedProfile = cfg.activeProfile
+if selectedProfile == "" or cfg.providerProfiles[selectedProfile] == nil then
+	selectedProfile = initialProfileNames[1] or ""
+end
+
 local ApiTab = Window:Tab({
 	Title = "接口",
 	Icon = "settings",
 })
-ApiTab:Section({ Title = "服务" })
+ApiTab:Section({ Title = "方案" })
+
+profileDropdown = ApiTab:Dropdown({
+	Title = "服务商方案",
+	Desc = "选择即切换 Key、地址与模型；运行中自动重启",
+	Values = initialProfileNames,
+	Value = selectedProfile ~= "" and selectedProfile or nil,
+	Multi = false,
+	Callback = function(v)
+		if applyingProfile then
+			return
+		end
+		local name = tostring(v or "")
+		if name ~= "" and cfg.providerProfiles[name] then
+			applyProviderProfile(name)
+		else
+			selectedProfile = name
+			if profileNameInput then
+				pcall(function()
+					profileNameInput:Set(name)
+				end)
+			end
+		end
+	end,
+})
+
+profileNameInput = ApiTab:Input({
+	Title = "方案名称",
+	Desc = "同名覆盖保存",
+	Placeholder = "例如 DeepSeek / 本地 Hy-MT3",
+	Value = selectedProfile,
+	Type = "Text",
+	Callback = function() end,
+})
+
+ApiTab:Button({
+	Title = "保存为方案",
+	Icon = "save",
+	Justify = "Center",
+	Color = Colors.Neutral,
+	Callback = function()
+		saveProviderProfile()
+	end,
+})
+
+ApiTab:Button({
+	Title = "删除方案",
+	Icon = "trash",
+	Justify = "Center",
+	Color = Colors.Danger,
+	Callback = function()
+		deleteProviderProfile()
+	end,
+})
+
+ApiTab:Section({ Title = "接口" })
 
 providerDropdown = ApiTab:Dropdown({
 	Title = "服务类型",
-	Desc = "OpenAI 兼容接口，或百度翻译",
-	Values = { "OpenAI 兼容", "百度通用翻译", "百度大模型翻译" },
+	Desc = "OpenAI 兼容、百度翻译或必应免费翻译",
+	Values = { "OpenAI 兼容", "百度通用翻译", "百度大模型翻译", "必应免费翻译" },
 	Value = providerLabel(cfg.provider),
 	Multi = false,
 	Callback = function(v)
 		local provider = providerFromLabel(tostring(v or "OpenAI 兼容"))
 		cfg.provider = provider
+		if applyingProfile then
+			return
+		end
 		local known = {
 			[providerDefaults("openai")] = true,
 			[providerDefaults("baidu")] = true,
 			[providerDefaults("baidu_llm")] = true,
+			[providerDefaults("bing")] = true,
 		}
 		local current = trim(cfg.endpoint)
-		if current == "" or known[current] then
+		local useDefaultEndpoint = (current == "" or known[current] ~= nil)
+		if provider == "bing" and not current:find("translatetext", 1, true) then
+			useDefaultEndpoint = true
+		end
+		if useDefaultEndpoint then
 			cfg.endpoint = providerDefaults(provider)
 			if endpointInput then
 				pcall(function()
@@ -3690,7 +4053,7 @@ providerDropdown = ApiTab:Dropdown({
 
 baiduAppIdInput = ApiTab:Input({
 	Title = "百度 APP ID",
-	Desc = "百度翻译开放平台 APPID，百度模式必填",
+	Desc = "百度翻译开放平台 APPID",
 	Placeholder = "数字 APPID",
 	Value = cfg.baiduAppId,
 	Type = "Text",
@@ -3701,7 +4064,7 @@ baiduAppIdInput = ApiTab:Input({
 
 apiKeyInput = ApiTab:Input({
 	Title = "API Key",
-	Desc = "OpenAI / 百度大模型填 API Key；百度通用填密钥；无鉴权可留空",
+	Desc = "百度通用填密钥，OpenAI 填 Key；必应留空",
 	Placeholder = "sk-...",
 	Value = cfg.apiKey,
 	Type = "Text",
@@ -3712,7 +4075,7 @@ apiKeyInput = ApiTab:Input({
 
 endpointInput = ApiTab:Input({
 	Title = "接口地址",
-	Desc = "OpenAI 兼容接口，支持 Base URL 或完整地址",
+	Desc = "Base URL 或完整地址",
 	Placeholder = "https://.../chat/completions",
 	Value = cfg.endpoint,
 	Type = "Text",
@@ -3723,6 +4086,7 @@ endpointInput = ApiTab:Input({
 
 modelInput = ApiTab:Input({
 	Title = "模型",
+	Desc = "OpenAI 兼容必填；必应留空",
 	Placeholder = "deepseek-chat",
 	Value = cfg.model,
 	Type = "Text",
@@ -3732,13 +4096,19 @@ modelInput = ApiTab:Input({
 })
 
 ApiTab:Button({
-	Title = "填入 Hy-MT3 本地预设",
+	Title = "填入本地 Hy-MT3",
 	Icon = "server",
 	Justify = "Center",
 	Color = Colors.Neutral,
 	Callback = function()
+		cfg.provider = "openai"
 		cfg.endpoint = "http://127.0.0.1:8088/v1/chat/completions"
 		cfg.model = "Hy-MT3-1.8B"
+		if providerDropdown then
+			pcall(function()
+				providerDropdown:Select("OpenAI 兼容")
+			end)
+		end
 		if endpointInput then
 			pcall(function()
 				endpointInput:Set(cfg.endpoint)
@@ -3750,6 +4120,33 @@ ApiTab:Button({
 			end)
 		end
 		notify("已填入预设", "接口 127.0.0.1:8088，模型 Hy-MT3-1.8B", "check", 3)
+	end,
+})
+
+ApiTab:Button({
+	Title = "切到必应免费翻译",
+	Icon = "refresh-cw",
+	Justify = "Center",
+	Color = Colors.Neutral,
+	Callback = function()
+		cfg.provider = "bing"
+		cfg.endpoint = BING_ENDPOINT
+		cfg.model = ""
+		if providerDropdown then
+			pcall(function()
+				providerDropdown:Select("必应免费翻译")
+			end)
+		end
+		if endpointInput then
+			pcall(function()
+				endpointInput:Set(cfg.endpoint)
+			end)
+		end
+		if modelInput then
+			pcall(function()
+				modelInput:Set("")
+			end)
+		end
 	end,
 })
 
@@ -3800,7 +4197,7 @@ targetDropdown = ApiTab:Dropdown({
 
 customTargetInput = ApiTab:Input({
 	Title = "自定义语言",
-	Desc = "填写后优先于下拉选项",
+	Desc = "优先于下拉选项",
 	Placeholder = "例如 English",
 	Value = cfg.customTarget,
 	Type = "Text",
@@ -3811,7 +4208,7 @@ customTargetInput = ApiTab:Input({
 
 glossaryInput = ApiTab:Input({
 	Title = "术语表",
-	Desc = "源=译名，用分号分隔；例如 Health=生命值; Mana=法力",
+	Desc = "源=译名，分号分隔",
 	Placeholder = "Health=生命值; Mana=法力",
 	Value = cfg.glossaryText,
 	Type = "Text",
@@ -3820,7 +4217,7 @@ glossaryInput = ApiTab:Input({
 	end,
 })
 
-ApiTab:Section({ Title = "配置" })
+ApiTab:Section({ Title = "保存" })
 
 ApiTab:Button({
 	Title = "保存配置",
@@ -3842,13 +4239,170 @@ ApiTab:Button({
 	end,
 })
 
+local function profileSuggestName()
+	if cfg.provider == "bing" or cfg.provider == "baidu" or cfg.provider == "baidu_llm" then
+		return providerLabel(cfg.provider)
+	end
+	local endpoint = trim(cfg.endpoint):lower()
+	if endpoint:find("api.deepseek.com", 1, true) then
+		return "DeepSeek"
+	elseif isLocalEndpoint(endpoint) then
+		return "本地 Hy-MT3"
+	end
+	local model = trim(cfg.model)
+	if model ~= "" then
+		return model
+	end
+	return "OpenAI"
+end
+
+local function collectProviderProfiles()
+	local names = {}
+	for name in pairs(cfg.providerProfiles) do
+		names[#names + 1] = name
+	end
+	table.sort(names)
+	return names
+end
+
+refreshProviderProfiles = function(preferred)
+	local names = collectProviderProfiles()
+	if profileDropdown then
+		pcall(function()
+			profileDropdown:Refresh(names)
+		end)
+	end
+	local pick = preferred
+	if pick and cfg.providerProfiles[pick] == nil then
+		pick = nil
+	end
+	if not pick and cfg.activeProfile ~= "" and cfg.providerProfiles[cfg.activeProfile] ~= nil then
+		pick = cfg.activeProfile
+	end
+	if not pick then
+		pick = names[1]
+	end
+	selectedProfile = pick or ""
+	if profileDropdown then
+		pcall(function()
+			profileDropdown:Select(selectedProfile ~= "" and selectedProfile or nil)
+		end)
+	end
+	if profileNameInput then
+		pcall(function()
+			profileNameInput:Set(selectedProfile)
+		end)
+	end
+end
+
+applyProviderProfile = function(name)
+	local profile = cfg.providerProfiles[name]
+	if type(profile) ~= "table" then
+		return false
+	end
+	applyingProfile = true
+	cfg.provider = profile.provider or "openai"
+	cfg.baiduAppId = profile.baiduAppId or ""
+	cfg.apiKey = profile.apiKey or ""
+	cfg.model = profile.model or ""
+	cfg.endpoint = profile.endpoint or ""
+	if cfg.endpoint == "" then
+		cfg.endpoint = providerDefaults(cfg.provider)
+	end
+	if cfg.model == "" and cfg.provider == "openai" then
+		cfg.model = "deepseek-chat"
+	end
+	cfg.activeProfile = name
+	selectedProfile = name
+	if providerDropdown then
+		pcall(function()
+			providerDropdown:Select(providerLabel(cfg.provider))
+		end)
+	end
+	if baiduAppIdInput then
+		pcall(function()
+			baiduAppIdInput:Set(cfg.baiduAppId)
+		end)
+	end
+	if apiKeyInput then
+		pcall(function()
+			apiKeyInput:Set(cfg.apiKey)
+		end)
+	end
+	if endpointInput then
+		pcall(function()
+			endpointInput:Set(cfg.endpoint)
+		end)
+	end
+	if modelInput then
+		pcall(function()
+			modelInput:Set(cfg.model)
+		end)
+	end
+	if profileNameInput then
+		pcall(function()
+			profileNameInput:Set(name)
+		end)
+	end
+	applyingProfile = false
+	saveConfig()
+	setStatus("已切换：" .. name)
+	if currentEngine then
+		applyAndStart()
+	end
+	return true
+end
+
+saveProviderProfile = function(explicitName)
+	syncConfigFromControls()
+	local name = sanitizeProfileName(explicitName or readControlString(profileNameInput, selectedProfile))
+	if name == "" then
+		name = sanitizeProfileName(profileSuggestName())
+	end
+	if name == "" then
+		name = "未命名方案"
+	end
+	cfg.providerProfiles[name] = {
+		provider = cfg.provider,
+		endpoint = trim(cfg.endpoint),
+		model = trim(cfg.model),
+		apiKey = trim(cfg.apiKey),
+		baiduAppId = trim(cfg.baiduAppId),
+	}
+	cfg.activeProfile = name
+	selectedProfile = name
+	refreshProviderProfiles(name)
+	saveConfig()
+	setStatus("已保存方案：" .. name)
+end
+
+deleteProviderProfile = function(explicitName)
+	local name = sanitizeProfileName(explicitName or selectedProfile)
+	if name == "" then
+		name = sanitizeProfileName(readControlString(profileNameInput, ""))
+	end
+	if name == "" or cfg.providerProfiles[name] == nil then
+		setStatus("请先选择要删除的方案")
+		return
+	end
+	cfg.providerProfiles[name] = nil
+	if cfg.activeProfile == name then
+		cfg.activeProfile = ""
+	end
+	refreshProviderProfiles()
+	saveConfig()
+	setStatus("已删除方案：" .. name)
+end
+
+refreshProviderProfiles()
+
 local InfoTab = Window:Tab({
 	Title = "说明",
 	Icon = "info",
 })
 InfoTab:Paragraph({
 	Title = "使用",
-	Desc = "填好接口与目标语言，打开“启用翻译”或点“应用并开始”。\n文本首次出现时请求译文，之后直接使用缓存。",
+	Desc = "在“方案”里保存常用服务商配置，选择即可切换 Key、地址与模型；然后打开“启用翻译”或点“应用并开始”。",
 	Image = "info",
 	TextSize = 14,
 })
@@ -3866,7 +4420,7 @@ InfoTab:Paragraph({
 })
 InfoTab:Paragraph({
 	Title = "接口",
-	Desc = "支持 OpenAI 兼容接口、百度通用翻译、百度大模型翻译。\n本地 Hy-MT3 需先启动 /root/llama-cpp/start-hy-mt3.sh，再点“填入 Hy-MT3 本地预设”；百度模式需填 APP ID 与密钥/API Key。",
+	Desc = "支持 OpenAI 兼容、百度通用翻译、百度大模型翻译、必应免费翻译。\n本地 Hy-MT3 需先启动 /root/llama-cpp/start-hy-mt3.sh；必应免费翻译免 Key，服务商方案可保存多组配置。",
 	Image = "info",
 	TextSize = 14,
 })
@@ -3878,7 +4432,7 @@ InfoTab:Paragraph({
 })
 InfoTab:Paragraph({
 	Title = "配置",
-	Desc = "配置保存在 ai_ui_translator_config/config.json；API Key 也在其中，请勿外传该文件。",
+	Desc = "配置保存在 ai_ui_translator_config/config.json；服务商方案与 API Key 都在其中，请勿外传该文件。",
 	Image = "info",
 	TextSize = 14,
 })
@@ -3912,6 +4466,18 @@ local control = {
 	end,
 	save = function()
 		return saveConfig()
+	end,
+	listProfiles = function()
+		return collectProviderProfiles()
+	end,
+	selectProfile = function(name)
+		return applyProviderProfile(tostring(name or ""))
+	end,
+	saveProfile = function(name)
+		return saveProviderProfile(name)
+	end,
+	deleteProfile = function(name)
+		return deleteProviderProfile(name)
 	end,
 	configFile = CONFIG_FILE,
 	destroy = function()
