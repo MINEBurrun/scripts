@@ -1,5 +1,5 @@
 -- ai-ui-translator-windui.luau
--- v2.9 · 通用 Roblox 客户端 · 界面翻译（WindUI 版）
+-- v3.0 · 通用 Roblox 客户端 · 界面翻译（WindUI 版）
 --
 -- 界面用 WindUI；引擎基于独立版 / VapeV4 UI 版，额外包含缓存池、可调并发、动效与统计：
 --   * 扫描 PlayerGui +（默认）gethui() 里其他脚本的面板
@@ -17,6 +17,7 @@
 --   * 完成动效：贪吃蛇逐字替换 / 打字机 / 淡入；配置页按服务商自动显示字段并填入默认地址
 --   * 搜索页：按译名高亮已翻译物品，或把原文填入游戏自带的背包搜索框
 --   * 流畅度：未变化文本跳过归一化、扫描节流 + 分帧、只跟踪可见文本、完成动画并发限制；效果开关即时生效
+--   * 准确性：混合语言按脚本占比判定；失败不写原文并冷却重试；占位符/标签严格校验、部分翻译检测；统一保护富文本标签并提供纯文本回退重试
 -- 用法：执行后 WindUI 窗口里填 API Key（或执行前设置
 -- getgenv().__AIUITranslatorConfig，字段同独立版），点“应用并开始”。
 -- 接口页可保存多个服务商方案（Key、地址、模型），选择即切换；配置写入
@@ -25,7 +26,7 @@
 -- 控制对象：getgenv().__AIUITranslatorWindUI
 --   :getEngine().stats / :save() / :stop(true) / :destroy()
 
-local VERSION = "2.9"
+local VERSION = "3.0"
 
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
@@ -316,27 +317,74 @@ local function isIconLabel(inst, text)
 	return false
 end
 
-local function isProbablyTargetLanguage(core, target)
-	local lower = target:lower()
-	local kana = hasKana(core)
-	local cjk = hasCJK(core)
-
+local function targetScriptKind(target)
+	local lower = tostring(target or ""):lower()
 	if lower:find("chinese", 1, true) or target:find("中文", 1, true) or target:find("汉语", 1, true) or target:find("漢語", 1, true) or lower:find("zh", 1, true) then
-		-- 已经含中文的文本通常已是目标语言，即使夹着英文品牌名/鱼名也不再重翻
-		if cjk and not kana then
-			return true
-		end
+		return "zh"
 	elseif lower:find("japanese", 1, true) or target:find("日本語", 1, true) or target:find("日语", 1, true) or target:find("日文", 1, true) then
-		if kana then
-			return true
-		end
+		return "ja"
 	elseif lower:find("korean", 1, true) or target:find("한국어", 1, true) or target:find("韩语", 1, true) or target:find("韓語", 1, true) then
-		if core:find("[\234-\237]") then
-			return true
+		return "ko"
+	end
+	return nil
+end
+
+local function countLatinLetters(text)
+	local n = 0
+	for i = 1, #text do
+		local b = string.byte(text, i)
+		if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) then
+			n = n + 1
 		end
 	end
+	return n
+end
 
-	return false
+local function countTargetScript(text, kind)
+	local n = 0
+	local i = 1
+	while i <= #text do
+		local b = string.byte(text, i)
+		if b < 128 then
+			i = i + 1
+		elseif b >= 240 then
+			i = i + 4
+		elseif b >= 224 then
+			if kind == "zh" and b >= 228 and b <= 233 then
+				n = n + 1
+			elseif kind == "ja" and b == 227 then
+				local b2 = string.byte(text, i + 1) or 0
+				if b2 == 129 or b2 == 130 then
+					n = n + 1
+				end
+			elseif kind == "ko" and b >= 234 and b <= 237 then
+				n = n + 1
+			end
+			i = i + 3
+		elseif b >= 192 then
+			i = i + 2
+		else
+			i = i + 1
+		end
+	end
+	return n
+end
+
+local function isProbablyTargetLanguage(core, target)
+	local kind = targetScriptKind(target)
+	if not kind then
+		return false
+	end
+	local targetChars = countTargetScript(core, kind)
+	if targetChars == 0 then
+		return false
+	end
+	local latin = countLatinLetters(core)
+	-- 混排文本：目标语言占主导才跳过；英文单词明显不少时仍送去翻译（保留已有目标语言）
+	if latin >= 4 and latin >= targetChars * 0.5 then
+		return false
+	end
+	return true
 end
 
 local function shouldTranslate(core, target)
@@ -481,23 +529,46 @@ local function fillTranslation(template, nums, colors, breaks, extras)
 	end))
 end
 
-local function placeholdersOk(key, translation)
-	for index in key:gmatch("{n(%d+)}") do
-		if not translation:find("{n" .. index .. "}", 1, true) then
+local function tokenCounts(text, pattern)
+	local counts = {}
+	for token in text:gmatch(pattern) do
+		counts[token] = (counts[token] or 0) + 1
+	end
+	return counts
+end
+
+local function tokenCountsEqual(a, b)
+	for token, count in pairs(a) do
+		if b[token] ~= count then
 			return false
 		end
 	end
-	for kind, letters in key:gmatch("{([a-z])([A-Z]+)}") do
-		if not translation:find("{" .. kind .. letters .. "}", 1, true) then
+	for token, count in pairs(b) do
+		if a[token] ~= count then
 			return false
 		end
 	end
 	return true
 end
 
+local function placeholdersOk(key, translation)
+	return tokenCountsEqual(tokenCounts(key, "{[%a][%w]*}"), tokenCounts(translation, "{[%a][%w]*}"))
+end
+
 local function tagsOk(key, translation)
+	local keyTags = {}
+	local valueTags = {}
 	for tag in key:gmatch("<[^>]+>") do
-		if not translation:find(tag, 1, true) then
+		keyTags[#keyTags + 1] = tag
+	end
+	for tag in translation:gmatch("<[^>]+>") do
+		valueTags[#valueTags + 1] = tag
+	end
+	if #keyTags ~= #valueTags then
+		return false
+	end
+	for i = 1, #keyTags do
+		if keyTags[i] ~= valueTags[i] then
 			return false
 		end
 	end
@@ -669,7 +740,63 @@ local function glossaryPromptLines(cfg, arrayJson)
 end
 
 -- 过滤明显的翻译异常：超长、模型自我重复、凭空多出的换行
-local function translationLooksReasonable(key, value)
+local KEEP_SOURCE_WORDS = {
+	roblox = true, discord = true, youtube = true, tiktok = true, twitter = true,
+	instagram = true, steam = true, xbox = true, playstation = true, nintendo = true,
+	google = true, apple = true, microsoft = true, windows = true, android = true,
+	iphone = true, amazon = true, netflix = true, spotify = true, github = true,
+	patreon = true, vip = true, afk = true, pvp = true, pve = true, fps = true,
+	rpg = true, mmo = true, xp = true, hp = true, mp = true, hud = true, npc = true,
+	bot = true, api = true, url = true, ui = true, ok = true, id = true,
+	dps = true, aoe = true, buff = true, debuff = true, cd = true, combo = true,
+	ttk = true, kda = true, gg = true, wp = true,
+}
+
+local function stripProtection(text)
+	local clean = text:gsub("<[^>]+>", " ")
+	clean = clean:gsub("{[%a][%w]*}", " ")
+	clean = clean:gsub("⟦%d+⟧", " ")
+	return clean
+end
+
+local function looksUntranslated(key, value, target)
+	local kind = targetScriptKind(target)
+	if not kind then
+		return false
+	end
+	local cleanKey = stripProtection(key)
+	local cleanValue = stripProtection(value)
+	local keyTargetChars = countTargetScript(cleanKey, kind)
+	local valueTargetChars = countTargetScript(cleanValue, kind)
+	local latin = countLatinLetters(cleanKey)
+	if latin < 4 then
+		return false
+	end
+	local lowerValue = cleanValue:lower()
+	local totalWords = 0
+	local keptWords = 0
+	for word in cleanKey:gmatch("[A-Za-z][A-Za-z'%-]+") do
+		if #word >= 3 then
+			totalWords = totalWords + 1
+			if lowerValue:find(word:lower(), 1, true) then
+				if not KEEP_SOURCE_WORDS[word:lower()] then
+					keptWords = keptWords + 1
+				end
+			end
+		end
+	end
+	if totalWords == 0 then
+		return false
+	end
+	if valueTargetChars == 0 then
+		-- 完全没有目标语言字符，且大部分英文词原样保留
+		return keyTargetChars == 0 and totalWords >= 2 and keptWords >= math.max(2, math.ceil(totalWords * 0.6))
+	end
+	-- 已翻译了一部分，但仍残留明显的英文原文词（排除品牌/缩写）
+	return keyTargetChars == 0 and keptWords >= 1
+end
+
+local function translationLooksReasonable(key, value, target)
 	if type(key) ~= "string" or type(value) ~= "string" or value == "" then
 		return false
 	end
@@ -702,15 +829,26 @@ local function translationLooksReasonable(key, value)
 			end
 		end
 	end
+	if target and looksUntranslated(key, value, target) then
+		return false
+	end
 	return true
 end
 
-local function validatePairs(keys, resolver)
+local function isValidTranslation(key, value, target)
+	return type(value) == "string"
+		and value ~= ""
+		and placeholdersOk(key, value)
+		and tagsOk(key, value)
+		and translationLooksReasonable(key, value, target)
+end
+
+local function validatePairs(keys, resolver, target)
 	local result = {}
 	local bad = {}
 	for i, key in ipairs(keys) do
 		local value = resolver(i, key)
-		if type(value) == "string" and value ~= "" and placeholdersOk(key, value) and tagsOk(key, value) and translationLooksReasonable(key, value) then
+		if isValidTranslation(key, value, target) then
 			result[key] = value
 		else
 			bad[key] = true
@@ -724,9 +862,10 @@ local function translateOpenAI(providers, cfg, keys)
 	local systemPrompt = table.concat({
 		"You localize Roblox game UI into " .. cfg.target .. ".",
 		"Input is a JSON array of UI strings. Return only a valid JSON array of translated strings with the same order and length. Do not merge, split, or omit items. No markdown, keys, notes, or extra text.",
-		"Translate the meaning, not word by word. Use concise, natural game UI wording and standard menu/settings terminology. Keep terminology consistent across the batch. Short labels usually name buttons or menu items, not media playback.",
-		"Keep placeholders such as {n1}, {cA}, {bA}, Roblox rich text tags, line breaks, URLs, emails, numbers, times, percentages, and player names exactly as written. Do not add punctuation.",
-		"Return strings already in " .. cfg.target .. ", proper names, and player names unchanged. Mirror ALL CAPS style when the target language uses letter case.",
+		"Use the exact target language and script. Translate the meaning, not word by word, with concise, natural game UI wording and standard menu/settings terminology. Keep terminology consistent across the batch. Short labels usually name buttons or menu items, not media playback.",
+		"If a string mixes source and target-language text, keep the target-language parts unchanged and translate only the rest. Translate ordinary item names, quest text, and menu labels; keep Roblox usernames, @mentions, brand names, codes, and clear identifiers unchanged.",
+		"Keep placeholders such as {n1}, {cA}, {bA}, protected tag tokens such as ⟦0⟧, line breaks, URLs, emails, numbers, times, percentages, and rich text tags exactly as written. Do not add extra punctuation or explanations.",
+		"Return strings already entirely in " .. cfg.target .. " and player names unchanged. Mirror ALL CAPS style when the target language uses letter case.",
 	}, "\n")
 	local glossaryLine = glossaryPromptLines(cfg, arrayJson)
 	if glossaryLine then
@@ -857,7 +996,7 @@ local function translateOpenAI(providers, cfg, keys)
 		elseif map then
 			value = map[key]
 		end
-		if type(value) == "string" and value ~= "" and placeholdersOk(key, value) and tagsOk(key, value) and translationLooksReasonable(key, value) then
+		if isValidTranslation(key, value, cfg.target) then
 			result[key] = value
 		else
 			bad[key] = true
@@ -1021,7 +1160,7 @@ local function translateBaidu(providers, cfg, keys)
 			return nil
 		end
 		return table.concat(lines, "\n")
-	end)
+	end, cfg.target)
 	return result, nil, bad
 end
 
@@ -1173,17 +1312,78 @@ local function translateBing(providers, cfg, keys)
 
 	local checked, bad = validatePairs(keys, function(_, key)
 		return result[key]
-	end)
+	end, cfg.target)
 	return checked, nil, bad
 end
 
-local function translateBatch(providers, cfg, keys)
-	if cfg.provider == "baidu" or cfg.provider == "baidu_llm" then
-		return translateBaidu(providers, cfg, keys)
-	elseif cfg.provider == "bing" then
-		return translateBing(providers, cfg, keys)
+-- 富文本标签先换成 ⟦n⟧ 记号，避免模型改引号/大小写；所有服务商统一处理
+local function protectTagsForModel(text)
+	local tags = {}
+	local protected = text:gsub("<[^>]+>", function(tag)
+		tags[#tags + 1] = tag
+		return "⟦" .. (#tags - 1) .. "⟧"
+	end)
+	return protected, tags
+end
+
+local function restoreTagsForModel(text, tags)
+	for i, tag in ipairs(tags) do
+		local marker = "⟦" .. (i - 1) .. "⟧"
+		text = text:gsub(marker, function()
+			return tag
+		end)
 	end
-	return translateOpenAI(providers, cfg, keys)
+	return text
+end
+
+local function translateBatch(providers, cfg, keys, plainRetry)
+	local protectedKeys = {}
+	local metas = {}
+	local validationKeys = {}
+	for i, key in ipairs(keys) do
+		if type(plainRetry) == "table" and plainRetry[key] then
+			-- 第二次重试去掉富文本，只翻可见文字；避免标签顺序被打乱
+			protectedKeys[i] = key:gsub("<[^>]+>", "")
+			metas[i] = {}
+			validationKeys[i] = protectedKeys[i]
+		else
+			local protected, tags = protectTagsForModel(key)
+			protectedKeys[i] = protected
+			metas[i] = tags
+			validationKeys[i] = key
+		end
+	end
+
+	local result, err, bad
+	if cfg.provider == "baidu" or cfg.provider == "baidu_llm" then
+		result, err, bad = translateBaidu(providers, cfg, protectedKeys)
+	elseif cfg.provider == "bing" then
+		result, err, bad = translateBing(providers, cfg, protectedKeys)
+	else
+		result, err, bad = translateOpenAI(providers, cfg, protectedKeys)
+	end
+	if type(result) ~= "table" then
+		return nil, err, bad
+	end
+
+	local out = {}
+	local outBad = {}
+	for i, key in ipairs(keys) do
+		local protectedKey = protectedKeys[i]
+		local value = result[protectedKey]
+		if value == nil then
+			value = result[key]
+		end
+		local restored = type(value) == "string" and restoreTagsForModel(value, metas[i]) or nil
+		if isValidTranslation(validationKeys[i], restored, cfg.target) then
+			out[key] = restored
+		elseif type(bad) == "table" and bad[protectedKey] then
+			outBad[key] = true
+		else
+			outBad[key] = true
+		end
+	end
+	return out, err, outBad
 end
 
 -- ───────────────────────── 持久化翻译缓存 ─────────────────────────
@@ -1502,7 +1702,7 @@ local function loadPoolScope(target)
 		if type(data) == "table" then
 			for source, translation in pairs(data) do
 				if type(source) == "string" and type(translation) == "string" then
-					if translationLooksReasonable(source, translation) then
+					if translationLooksReasonable(source, translation, target) then
 						if scope[source] == nil then
 							scope[source] = translation
 						end
@@ -1562,7 +1762,7 @@ local function getSharedCache(placeId, jobId, target)
 		if type(data) == "table" then
 			for source, translation in pairs(data) do
 				if type(source) == "string" and type(translation) == "string" then
-					if translationLooksReasonable(source, translation) then
+					if translationLooksReasonable(source, translation, target) then
 						cache[source] = translation
 					else
 						needsClean = true
@@ -1663,6 +1863,9 @@ local function createEngine(cfg, ui)
 	local singlePending = {}
 	local singleOnly = {}
 	local invalidRetries = {}
+	local failedUntil = {}
+	local FAILED_RETRY_SECONDS = 180
+	engine.failedKeys = failedUntil
 	local freshUntil = {}
 	local keyText = {}
 	local textSignals = {}
@@ -1706,7 +1909,7 @@ local function createEngine(cfg, ui)
 	local function getCached(key)
 		local value = hotCache[key]
 		if value ~= nil then
-			if translationLooksReasonable(key, value) then
+			if translationLooksReasonable(key, value, cfg.target) then
 				engine.stats.hotHits = engine.stats.hotHits + 1
 				return value
 			end
@@ -1714,7 +1917,7 @@ local function createEngine(cfg, ui)
 		end
 		local changed = false
 		value = cache[key]
-		if value ~= nil and not translationLooksReasonable(key, value) then
+		if value ~= nil and not translationLooksReasonable(key, value, cfg.target) then
 			cache[key] = nil
 			serverDirty = true
 			changed = true
@@ -1722,7 +1925,7 @@ local function createEngine(cfg, ui)
 		end
 		if value == nil then
 			value = poolScope[key]
-			if value ~= nil and not translationLooksReasonable(key, value) then
+			if value ~= nil and not translationLooksReasonable(key, value, cfg.target) then
 				poolScope[key] = nil
 				poolDirty = true
 				changed = true
@@ -2340,6 +2543,10 @@ local function createEngine(cfg, ui)
 	end
 
 	local function enqueue(key, hot, inst, prop, text)
+		local retryAt = failedUntil[key]
+		if retryAt and os.clock() < retryAt then
+			return
+		end
 		if type(text) == "string" and text ~= "" and keyText[key] == nil then
 			keyText[key] = text
 		end
@@ -2665,8 +2872,19 @@ local function createEngine(cfg, ui)
 			state.lastApply = os.clock()
 		else
 			if shouldTranslate(core, cfg.target) then
-				showFx(inst)
-				enqueue(newNorm, hot, inst, prop, core)
+				local retryAt = failedUntil[newNorm] or (oldNorm and failedUntil[oldNorm])
+				if retryAt and os.clock() < retryAt then
+					releaseFx(inst, false)
+				else
+					if retryAt then
+						failedUntil[newNorm] = nil
+						if oldNorm then
+							failedUntil[oldNorm] = nil
+						end
+					end
+					showFx(inst)
+					enqueue(newNorm, hot, inst, prop, core)
+				end
 			else
 				releaseFx(inst, false)
 			end
@@ -3134,8 +3352,17 @@ local function createEngine(cfg, ui)
 			engine.stats.requests = engine.stats.requests + 1
 			refreshStatus()
 
+			local plainBatch = nil
+			for _, key in ipairs(batch) do
+				if (invalidRetries[key] or 0) >= 1 then
+					if not plainBatch then
+						plainBatch = {}
+					end
+					plainBatch[key] = true
+				end
+			end
 			local requestStartedAt = os.clock()
-			local okCall, first, second, third = pcall(translateBatch, providers, cfg, batch)
+			local okCall, first, second, third = pcall(translateBatch, providers, cfg, batch, plainBatch)
 			local elapsedMs = math.max(0, (os.clock() - requestStartedAt) * 1000)
 			engine.stats.totalMs = engine.stats.totalMs + elapsedMs
 			engine.stats.lastMs = elapsedMs
@@ -3185,6 +3412,7 @@ local function createEngine(cfg, ui)
 							keyText[key] = nil
 							singleOnly[key] = nil
 							invalidRetries[key] = nil
+							failedUntil[key] = nil
 						elseif bad and bad[key] then
 							local attempts = invalidRetries[key] or 0
 							if attempts < 2 then
@@ -3196,21 +3424,18 @@ local function createEngine(cfg, ui)
 									singlePending[#singlePending + 1] = key
 								end
 							else
-								cache[key] = key
-								poolScope[key] = key
-								hotCache[key] = key
-								serverDirty = true
-								poolDirty = true
+								-- 不把失败结果写成原文；冷却后重新尝试
+								failedUntil[key] = os.clock() + FAILED_RETRY_SECONDS
 								singleOnly[key] = nil
 								invalidRetries[key] = nil
 								keyText[key] = nil
 							end
 						else
-							cache[key] = key
-							poolScope[key] = key
-							hotCache[key] = key
-							serverDirty = true
-							poolDirty = true
+							-- 返回中没有这一项，同样视为失败，不写缓存
+							failedUntil[key] = os.clock() + FAILED_RETRY_SECONDS
+							singleOnly[key] = nil
+							invalidRetries[key] = nil
+							keyText[key] = nil
 						end
 						if index % 4 == 0 then
 							engine.wakeScan = true
@@ -3334,6 +3559,7 @@ local function createEngine(cfg, ui)
 		singlePending = {}
 		singleOnly = {}
 		invalidRetries = {}
+		failedUntil = {}
 		freshUntil = {}
 		keyText = {}
 		saveCacheNow()
