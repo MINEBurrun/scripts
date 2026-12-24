@@ -1,5 +1,5 @@
 -- ai-ui-translator-windui.luau
--- v2.1 · 通用 Roblox 客户端 · 界面翻译（WindUI 版）
+-- v2.2 · 通用 Roblox 客户端 · 界面翻译（WindUI 版）
 --
 -- 界面用 WindUI；引擎基于独立版 / VapeV4 UI 版，额外包含缓存池、可调并发、动效与统计：
 --   * 扫描 PlayerGui +（默认）gethui() 里其他脚本的面板
@@ -12,6 +12,7 @@
 --   * AI 并发数可调（默认 3，范围 1–8）、隐藏界面跳过、写回分批
 --   * 支持 OpenAI 兼容接口、百度通用翻译、百度大模型翻译
 --   * 缓存版本化、自适应调度、按需扫描、扩展占位符、术语表、JSON 约束、逐条写回、失败重试
+--   * 缓存加固：尽量落盘原文不变的结果，旧命名空间回退复用，3 次命中进入热缓存
 -- 用法：执行后 WindUI 窗口里填 API Key（或执行前设置
 -- getgenv().__AIUITranslatorConfig，字段同独立版），点“应用并开始”。
 -- 接口页可选择目标语言，并“保存配置”（含 API Key）到执行器工作目录的
@@ -19,7 +20,7 @@
 -- 控制对象：getgenv().__AIUITranslatorWindUI
 --   :getEngine().stats / :save() / :stop(true) / :destroy()
 
-local VERSION = "2.1"
+local VERSION = "2.2"
 
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
@@ -964,8 +965,8 @@ local CACHE_ROOT = "ai_ui_translator_cache"
 local CACHE_ENV_KEY = "__AIUITranslatorServerCache"
 local LEGACY_ENV_KEY = "__AIUITranslatorCache"
 local LEGACY_CACHE_FILE = "ai_ui_translator_cache.json"
-local MAX_CACHE_PER_SCOPE = 20000
-local MAX_CACHE_FILE_BYTES = 8 * 1024 * 1024
+local MAX_CACHE_PER_SCOPE = 50000
+local MAX_CACHE_FILE_BYTES = 16 * 1024 * 1024
 local CACHE_SCHEMA_VERSION = "v2"
 local PROMPT_VERSION = "p3"
 
@@ -1171,7 +1172,7 @@ local function makeServerSnapshot(serverCache)
 			local entries = {}
 			local count = 0
 			for source, translation in pairs(scope) do
-				if type(source) == "string" and type(translation) == "string" and source ~= translation then
+				if type(source) == "string" and type(translation) == "string" then
 					entries[source] = translation
 					count = count + 1
 					if count >= MAX_CACHE_PER_SCOPE then
@@ -1204,8 +1205,8 @@ local POOL_FILE = CACHE_ROOT .. "/pool.json"
 local POOL_ENV_KEY = "__AIUITranslatorPoolCache"
 local POOL_LRU_ENV_KEY = "__AIUITranslatorPoolLRU"
 local POOL_SEQ_ENV_KEY = "__AIUITranslatorPoolSeq"
-local MAX_POOL_PER_LANGUAGE = 50000
-local MAX_POOL_FILE_BYTES = 16 * 1024 * 1024
+local MAX_POOL_PER_LANGUAGE = 100000
+local MAX_POOL_FILE_BYTES = 32 * 1024 * 1024
 
 local function touchPoolKey(namespace, key)
 	local lru = rawget(env, POOL_LRU_ENV_KEY)
@@ -1284,7 +1285,7 @@ local function makePoolSnapshot(pool)
 			local count = 0
 			local nsLru = type(lru) == "table" and type(lru[language]) == "table" and lru[language] or {}
 			for source, translation in pairs(scope) do
-				if type(source) == "string" and type(translation) == "string" and source ~= translation then
+				if type(source) == "string" and type(translation) == "string" then
 					count = count + 1
 					items[#items + 1] = { source = source, translation = translation, touch = type(nsLru[source]) == "number" and nsLru[source] or 0 }
 				end
@@ -1485,6 +1486,7 @@ local function createEngine(cfg, ui)
 			invalidRetries = 0,
 			totalMs = 0,
 			lastMs = 0,
+			hotHits = 0,
 		},
 		lastError = nil,
 		failCount = 0,
@@ -1541,15 +1543,71 @@ local function createEngine(cfg, ui)
 	local poolCache, poolScope = getPoolScope(cacheNamespace)
 	local cacheSaveScheduled = false
 	local lastCacheSaveAt = os.clock()
-	local CACHE_SAVE_INTERVAL = 20
+	local CACHE_SAVE_INTERVAL = 5
+	local hotCache = {}
+	local hitCounts = {}
+	local fallbackCache = {}
+	local serverDirty = false
+	local poolDirty = false
+	local scheduleCacheSave = nil
+
+	local function absorbFallbackScopes(maps, target)
+		if type(maps) ~= "table" then
+			return
+		end
+		local targetName = tostring(target or "")
+		local prefix = targetName .. "|"
+		for namespace, scope in pairs(maps) do
+			if type(scope) == "table" and type(namespace) == "string"
+				and (namespace == targetName or namespace:sub(1, #prefix) == prefix) then
+				for source, translation in pairs(scope) do
+					if type(source) == "string" and type(translation) == "string" and fallbackCache[source] == nil then
+						fallbackCache[source] = translation
+					end
+				end
+			end
+		end
+	end
+	absorbFallbackScopes(sharedCache[serverKey], cfg.target)
+	absorbFallbackScopes(poolCache, cfg.target)
 
 	local function getCached(key)
-		local value = cache[key]
+		local value = hotCache[key]
+		if value ~= nil then
+			engine.stats.hotHits = engine.stats.hotHits + 1
+			return value
+		end
+		value = cache[key]
+		local fromServer = value ~= nil
 		if value == nil then
 			value = poolScope[key]
-			if value ~= nil then
-				touchPoolKey(cacheNamespace, key)
+		end
+		if value == nil then
+			value = fallbackCache[key]
+		end
+		if value == nil then
+			return nil
+		end
+		-- 有缓存就复用并尽快落盘：旧命名空间/旧语言键的结果也迁移进当前缓存
+		if not fromServer and cache[key] == nil then
+			cache[key] = value
+			serverDirty = true
+			if scheduleCacheSave then
+				scheduleCacheSave()
 			end
+		end
+		if poolScope[key] == nil then
+			poolScope[key] = value
+			poolDirty = true
+			if scheduleCacheSave then
+				scheduleCacheSave()
+			end
+		end
+		touchPoolKey(cacheNamespace, key)
+		local hits = (hitCounts[key] or 0) + 1
+		hitCounts[key] = hits
+		if hits >= 3 then
+			hotCache[key] = value
 		end
 		return value
 	end
@@ -1557,13 +1615,17 @@ local function createEngine(cfg, ui)
 	local function saveCacheNow()
 		lastCacheSaveAt = os.clock()
 		local serverCache = sharedCache[serverKey]
-		if type(serverCache) == "table" then
-			saveServerCache(serverCache, placeId, jobId)
+		if serverDirty and type(serverCache) == "table" then
+			if saveServerCache(serverCache, placeId, jobId) then
+				serverDirty = false
+			end
 		end
-		savePoolCache(poolCache)
+		if poolDirty and savePoolCache(poolCache) then
+			poolDirty = false
+		end
 	end
 
-	local function scheduleCacheSave()
+	scheduleCacheSave = function()
 		if cacheSaveScheduled then
 			return
 		end
@@ -2735,6 +2797,8 @@ local function createEngine(cfg, ui)
 							end
 							cache[key] = translatedValue
 							poolScope[key] = translatedValue
+							serverDirty = true
+							poolDirty = true
 							touchPoolKey(cacheNamespace, key)
 							freshUntil[key] = os.clock() + 5
 							keyText[key] = nil
@@ -2752,12 +2816,20 @@ local function createEngine(cfg, ui)
 								end
 							else
 								cache[key] = key
+								poolScope[key] = key
+								serverDirty = true
+								poolDirty = true
+								touchPoolKey(cacheNamespace, key)
 								singleOnly[key] = nil
 								invalidRetries[key] = nil
 								keyText[key] = nil
 							end
 						else
 							cache[key] = key
+							poolScope[key] = key
+							serverDirty = true
+							poolDirty = true
+							touchPoolKey(cacheNamespace, key)
 						end
 						if index % 4 == 0 then
 							engine.wakeScan = true
