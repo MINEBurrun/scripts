@@ -1,5 +1,5 @@
 -- ai-ui-translator-windui.luau
--- v3.1 · 通用 Roblox 客户端 · 界面翻译（WindUI 版）
+-- v3.2 · 通用 Roblox 客户端 · 界面翻译（WindUI 版）
 --
 -- 界面用 WindUI；引擎基于独立版 / VapeV4 UI 版，额外包含缓存池、可调并发、动效与统计：
 --   * 扫描 PlayerGui +（默认）gethui() 里其他脚本的面板
@@ -26,7 +26,7 @@
 -- 控制对象：getgenv().__AIUITranslatorWindUI
 --   :getEngine().stats / :save() / :stop(true) / :destroy()
 
-local VERSION = "3.1"
+local VERSION = "3.2"
 
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
@@ -865,7 +865,7 @@ local function translateOpenAI(providers, cfg, keys)
 		"Input is a JSON array of UI strings. Return only a valid JSON array of translated strings with the same order and length. Do not merge, split, or omit items. No markdown, keys, notes, or extra text.",
 		"Use the exact target language and script. Translate the meaning, not word by word, with concise, natural game UI wording and standard menu/settings terminology. Keep terminology consistent across the batch. Short labels usually name buttons or menu items, not media playback.",
 		"If a string mixes source and target-language text, keep the target-language parts unchanged and translate only the rest. Translate ordinary item names, quest text, and menu labels; keep Roblox usernames, @mentions, brand names, codes, and clear identifiers unchanged.",
-		"Keep placeholders such as {n1}, {cA}, {bA}, protected tag tokens such as ⟦0⟧, line breaks, URLs, emails, numbers, times, percentages, and rich text tags exactly as written. Do not add extra punctuation or explanations.",
+		"Keep placeholders such as {n1}, {cA}, {bA}, protected tag tokens such as {xA}, line breaks, URLs, emails, numbers, times, percentages, and rich text tags exactly as written. Do not add extra punctuation or explanations.",
 		"Return strings already entirely in " .. cfg.target .. " and player names unchanged. Mirror ALL CAPS style when the target language uses letter case.",
 	}, "\n")
 	local glossaryLine = glossaryPromptLines(cfg, arrayJson)
@@ -1318,23 +1318,33 @@ local function translateBing(providers, cfg, keys)
 end
 
 -- 富文本标签先换成 ⟦n⟧ 记号，避免模型改引号/大小写；所有服务商统一处理
+local function cleanStrayMarkers(text)
+	if type(text) ~= "string" then
+		return text
+	end
+	if text:find("⟦", 1, true) or text:find("⟧", 1, true) then
+		text = text:gsub("⟦", ""):gsub("⟧", "")
+	end
+	return text
+end
+
 local function protectTagsForModel(text)
 	local tags = {}
 	local protected = text:gsub("<[^>]+>", function(tag)
 		tags[#tags + 1] = tag
-		return "⟦" .. (#tags - 1) .. "⟧"
+		return "{x" .. colorIndexToLetters(#tags) .. "}"
 	end)
 	return protected, tags
 end
 
 local function restoreTagsForModel(text, tags)
 	for i, tag in ipairs(tags) do
-		local marker = "⟦" .. (i - 1) .. "⟧"
+		local marker = "{x" .. colorIndexToLetters(i) .. "}"
 		text = text:gsub(marker, function()
 			return tag
 		end)
 	end
-	return text
+	return cleanStrayMarkers(text)
 end
 
 local function translateBatch(providers, cfg, keys, plainRetry)
@@ -1703,6 +1713,11 @@ local function loadPoolScope(target)
 		if type(data) == "table" then
 			for source, translation in pairs(data) do
 				if type(source) == "string" and type(translation) == "string" then
+					local originalTranslation = translation
+					translation = cleanStrayMarkers(translation)
+					if translation ~= originalTranslation then
+						needsClean = true
+					end
 					if translationLooksReasonable(source, translation, target) then
 						if scope[source] == nil then
 							scope[source] = translation
@@ -1763,6 +1778,11 @@ local function getSharedCache(placeId, jobId, target)
 		if type(data) == "table" then
 			for source, translation in pairs(data) do
 				if type(source) == "string" and type(translation) == "string" then
+					local originalTranslation = translation
+					translation = cleanStrayMarkers(translation)
+					if translation ~= originalTranslation then
+						needsClean = true
+					end
 					if translationLooksReasonable(source, translation, target) then
 						cache[source] = translation
 					else
@@ -1909,6 +1929,20 @@ local function createEngine(cfg, ui)
 
 	local function getCached(key)
 		local value = hotCache[key]
+		if type(value) == "string" then
+			local cleaned = cleanStrayMarkers(value)
+			if cleaned ~= value then
+				value = cleaned
+				hotCache[key] = value
+				cache[key] = value
+				poolScope[key] = value
+				serverDirty = true
+				poolDirty = true
+				if scheduleCacheSave then
+					scheduleCacheSave()
+				end
+			end
+		end
 		if value ~= nil then
 			if translationLooksReasonable(key, value, cfg.target) then
 				engine.stats.hotHits = engine.stats.hotHits + 1
@@ -1918,6 +1952,15 @@ local function createEngine(cfg, ui)
 		end
 		local changed = false
 		value = cache[key]
+		if type(value) == "string" then
+			local cleaned = cleanStrayMarkers(value)
+			if cleaned ~= value then
+				value = cleaned
+				cache[key] = value
+				serverDirty = true
+				changed = true
+			end
+		end
 		if value ~= nil and not translationLooksReasonable(key, value, cfg.target) then
 			cache[key] = nil
 			serverDirty = true
@@ -1926,6 +1969,15 @@ local function createEngine(cfg, ui)
 		end
 		if value == nil then
 			value = poolScope[key]
+			if type(value) == "string" then
+				local cleaned = cleanStrayMarkers(value)
+				if cleaned ~= value then
+					value = cleaned
+					poolScope[key] = value
+					poolDirty = true
+					changed = true
+				end
+			end
 			if value ~= nil and not translationLooksReasonable(key, value, cfg.target) then
 				poolScope[key] = nil
 				poolDirty = true
