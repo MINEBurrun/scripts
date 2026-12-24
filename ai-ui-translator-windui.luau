@@ -1,5 +1,5 @@
 -- ai-ui-translator-windui.luau
--- v2.7 · 通用 Roblox 客户端 · 界面翻译（WindUI 版）
+-- v2.8 · 通用 Roblox 客户端 · 界面翻译（WindUI 版）
 --
 -- 界面用 WindUI；引擎基于独立版 / VapeV4 UI 版，额外包含缓存池、可调并发、动效与统计：
 --   * 扫描 PlayerGui +（默认）gethui() 里其他脚本的面板
@@ -13,6 +13,9 @@
 --   * 支持 OpenAI 兼容接口、百度通用翻译、百度大模型翻译、必应免费翻译；服务商方案一键切换
 --   * 缓存版本化、自适应调度、按需扫描、扩展占位符、术语表、JSON 约束、逐条写回、失败重试
 --   * 缓存：按目标语言复用，翻译一次直接进热缓存并立即落盘当前游戏；命中结果也闪白
+--   * 异常译文检测：超长/自重复/凭空换行直接丢弃，不写入缓存，并清理已有脏缓存
+--   * 完成动效：贪吃蛇逐字替换 / 打字机 / 淡入；配置页按服务商自动显示字段并填入默认地址
+--   * 搜索页：按译名高亮已翻译物品，或把原文填入游戏自带的背包搜索框
 -- 用法：执行后 WindUI 窗口里填 API Key（或执行前设置
 -- getgenv().__AIUITranslatorConfig，字段同独立版），点“应用并开始”。
 -- 接口页可保存多个服务商方案（Key、地址、模型），选择即切换；配置写入
@@ -21,7 +24,7 @@
 -- 控制对象：getgenv().__AIUITranslatorWindUI
 --   :getEngine().stats / :save() / :stop(true) / :destroy()
 
-local VERSION = "2.7"
+local VERSION = "2.8"
 
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
@@ -664,12 +667,49 @@ local function glossaryPromptLines(cfg, arrayJson)
 	return "UI glossary; use these exact translations whenever the source term appears: " .. table.concat(lines, "; ")
 end
 
+-- 过滤明显的翻译异常：超长、模型自我重复、凭空多出的换行
+local function translationLooksReasonable(key, value)
+	if type(key) ~= "string" or type(value) ~= "string" or value == "" then
+		return false
+	end
+	local keyLen = #key
+	local valueLen = #value
+	if valueLen > 8000 then
+		return false
+	end
+	if valueLen > math.max(96, keyLen * 5 + 64) then
+		return false
+	end
+	if not key:find("\n", 1, true) and value:find("\n", 1, true) then
+		return false
+	end
+	if valueLen >= math.max(160, keyLen * 2) then
+		local probe = value:sub(1, 48)
+		if #probe >= 48 then
+			local count = 0
+			local pos = 1
+			while true do
+				local startAt = value:find(probe, pos, true)
+				if not startAt then
+					break
+				end
+				count = count + 1
+				if count >= 3 then
+					return false
+				end
+				pos = startAt + #probe
+			end
+		end
+	end
+	return true
+end
+
 local function validatePairs(keys, resolver)
 	local result = {}
 	local bad = {}
 	for i, key in ipairs(keys) do
 		local value = resolver(i, key)
-		if type(value) == "string" and value ~= "" and placeholdersOk(key, value) and tagsOk(key, value) then
+		if type(value) == "string" and value ~= "" and placeholdersOk(key, value) and tagsOk(key, value) and translationLooksReasonable(key, value) then
 			result[key] = value
 		else
 			bad[key] = true
@@ -816,7 +856,7 @@ local function translateOpenAI(providers, cfg, keys)
 		elseif map then
 			value = map[key]
 		end
-		if type(value) == "string" and value ~= "" and placeholdersOk(key, value) and tagsOk(key, value) then
+		if type(value) == "string" and value ~= "" and placeholdersOk(key, value) and tagsOk(key, value) and translationLooksReasonable(key, value) then
 			result[key] = value
 		else
 			bad[key] = true
@@ -1442,7 +1482,7 @@ local function loadPoolScope(target)
 		local data = decodeCacheContent(content)
 		if type(data) == "table" then
 			for source, translation in pairs(data) do
-				if type(source) == "string" and type(translation) == "string" and scope[source] == nil then
+				if type(source) == "string" and type(translation) == "string" and scope[source] == nil and translationLooksReasonable(source, translation) then
 					scope[source] = translation
 				end
 			end
@@ -1493,7 +1533,7 @@ local function getSharedCache(placeId, jobId, target)
 		local data = decodeCacheContent(content)
 		if type(data) == "table" then
 			for source, translation in pairs(data) do
-				if type(source) == "string" and type(translation) == "string" then
+				if type(source) == "string" and type(translation) == "string" and translationLooksReasonable(source, translation) then
 					cache[source] = translation
 				end
 			end
@@ -1598,6 +1638,7 @@ local function createEngine(cfg, ui)
 	local trackedList = {}
 	local prefetchCursor = 0
 	local states = {}
+	local completionAnim = {}
 	local connections = {}
 	local trackedCount = 0
 	local scanRoots = {}
@@ -1629,19 +1670,37 @@ local function createEngine(cfg, ui)
 	local function getCached(key)
 		local value = hotCache[key]
 		if value ~= nil then
-			engine.stats.hotHits = engine.stats.hotHits + 1
-			return value
+			if translationLooksReasonable(key, value) then
+				engine.stats.hotHits = engine.stats.hotHits + 1
+				return value
+			end
+			hotCache[key] = nil
 		end
+		local changed = false
 		value = cache[key]
+		if value ~= nil and not translationLooksReasonable(key, value) then
+			cache[key] = nil
+			serverDirty = true
+			changed = true
+			value = nil
+		end
 		if value == nil then
 			value = poolScope[key]
+			if value ~= nil and not translationLooksReasonable(key, value) then
+				poolScope[key] = nil
+				poolDirty = true
+				changed = true
+				value = nil
+			end
+		end
+		if changed and scheduleCacheSave then
+			scheduleCacheSave()
 		end
 		if value == nil then
 			return nil
 		end
 		-- 命中后直接进内存热缓存，并把缺少的一侧补进缓存
 		hotCache[key] = value
-		local changed = false
 		if cache[key] == nil then
 			cache[key] = value
 			serverDirty = true
@@ -2245,6 +2304,168 @@ local function createEngine(cfg, ui)
 		engine.wakeWorker = true
 	end
 
+	-- 翻译完成动效：贪吃蛇（逐字替换）/ 打字机（逐字 + 光标）/ 淡入
+	local function completionModeOf()
+		local mode = cfg.completionFx
+		if mode ~= "snake" and mode ~= "typewriter" and mode ~= "fade" and mode ~= "off" then
+			mode = "snake"
+		end
+		return mode
+	end
+
+	local function utf8CharCount(text)
+		local ok, length = pcall(utf8.len, text)
+		if ok and length then
+			return length
+		end
+		return #text
+	end
+
+	local function utf8Prefix(text, count)
+		if count <= 0 then
+			return ""
+		end
+		if count >= #text then
+			return text
+		end
+		local ok, length = pcall(utf8.len, text)
+		if ok and length then
+			local offset = utf8.offset(text, count + 1)
+			if offset then
+				return text:sub(1, offset - 1)
+			end
+		end
+		return text:sub(1, count)
+	end
+
+	local function canAnimateCompletion(inst, newText, mode)
+		if mode == "off" then
+			return false
+		end
+		if not (inst:IsA("TextLabel") or inst:IsA("TextButton")) then
+			return false
+		end
+		if isTextBoxFocused(inst) then
+			return false
+		end
+		if newText:find("<", 1, true) or newText:find("\n", 1, true) then
+			return false
+		end
+		local length = #newText
+		if length < 2 or length > 240 then
+			return false
+		end
+		if mode == "fade" and not inst.TextTransparency then
+			return false
+		end
+		return true
+	end
+
+	local function writeCompletionText(inst, prop, text)
+		engine.writing = inst
+		local ok = pcall(function()
+			inst[prop] = text
+		end)
+		engine.writing = nil
+		return ok
+	end
+
+	local function readCompletionText(inst, prop)
+		local ok, value = pcall(function()
+			return inst[prop]
+		end)
+		if ok and type(value) == "string" then
+			return value
+		end
+		return nil
+	end
+
+	local function runCompletionAnimation(inst, prop, lead, translated, tail, newText, token, mode)
+		if completionAnim[inst] ~= token then
+			return false
+		end
+		if mode == "fade" then
+			if not writeCompletionText(inst, prop, newText) then
+				return false
+			end
+			local okRead, originalTransparency = pcall(function()
+				return inst.TextTransparency
+			end)
+			if okRead and type(originalTransparency) == "number" then
+				pcall(function()
+					inst.TextTransparency = math.max(originalTransparency, 0.85)
+				end)
+				local okTween, tween = pcall(function()
+					return TweenService:Create(inst, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+						TextTransparency = originalTransparency,
+					})
+				end)
+				if okTween and tween then
+					tween:Play()
+				else
+					pcall(function()
+						inst.TextTransparency = originalTransparency
+					end)
+				end
+			end
+			if completionAnim[inst] == token then
+				playFlash(inst)
+			end
+			return true
+		end
+
+		local chars = utf8CharCount(translated)
+		if chars <= 0 then
+			return false
+		end
+		local interval
+		local chunk
+		if mode == "typewriter" then
+			interval = 0.018
+			chunk = math.max(1, math.ceil(chars / math.min(chars, 48)))
+		else
+			interval = 0.012
+			chunk = math.max(1, math.ceil(chars / math.min(chars, 28)))
+		end
+		local shown = 0
+		local lastText = nil
+		while shown < chars do
+			if completionAnim[inst] ~= token or not engine.running then
+				return false
+			end
+			if not inst.Parent then
+				return false
+			end
+			if lastText ~= nil and readCompletionText(inst, prop) ~= lastText then
+				return false
+			end
+			shown = math.min(chars, shown + chunk)
+			local body = utf8Prefix(translated, shown)
+			local text = lead .. body .. tail
+			if mode == "typewriter" then
+				text = lead .. body .. "▌" .. tail
+			end
+			if not writeCompletionText(inst, prop, text) then
+				return false
+			end
+			lastText = text
+			if shown < chars then
+				task.wait(interval)
+			end
+		end
+		if completionAnim[inst] ~= token or not engine.running or not inst.Parent then
+			return false
+		end
+		if readCompletionText(inst, prop) ~= lastText then
+			return false
+		end
+		if not writeCompletionText(inst, prop, newText) then
+			return false
+		end
+		playFlash(inst)
+		return true
+	end
+
 	-- 返回：lead, core, tail, 旧归一化, 旧数字, 新归一化, 新数字, 新颜色, 新换行, 额外占位符
 	local function prepare(cur)
 		local lead, core, tail = splitSpace(cur)
@@ -2257,6 +2478,9 @@ local function createEngine(cfg, ui)
 	end
 
 	local function process(inst, prop, cur, hot)
+		if completionAnim[inst] then
+			return false
+		end
 		local wrote = false
 		local lead, core, tail, oldNorm, oldNums, newNorm, newNums, newColors, newBreaks, newExtras = prepare(cur)
 		if not lead then
@@ -2323,6 +2547,28 @@ local function createEngine(cfg, ui)
 			end
 
 			local newText = lead .. translated .. tail
+			local completionMode = completionModeOf()
+			if newText ~= cur and canAnimateCompletion(inst, newText, completionMode) then
+				local token = {}
+				completionAnim[inst] = token
+				state.orig = cur
+				state.applied = newText
+				state.appliedTrans = translated
+				state.lastApply = os.clock()
+				if not isFresh then
+					engine.stats.cacheHits = engine.stats.cacheHits + 1
+				end
+				task.spawn(function()
+					local completed = runCompletionAnimation(inst, prop, lead, translated, tail, newText, token, completionMode)
+					if completionAnim[inst] == token then
+						completionAnim[inst] = nil
+					end
+					if not completed then
+						return
+					end
+				end)
+				return true
+			end
 			if newText ~= cur then
 				engine.writing = inst
 				local ok = pcall(function()
@@ -2976,6 +3222,7 @@ local function createEngine(cfg, ui)
 			return
 		end
 		engine.running = false
+		completionAnim = {}
 		if restore then
 			restoreTexts()
 		end
@@ -3059,6 +3306,130 @@ local function createEngine(cfg, ui)
 	-- 暴露只读统计给脚本调用
 	engine.getStats = function()
 		return engine.stats
+	end
+
+	-- 在已翻译的界面文字里搜索译文；可同时高亮匹配项
+	function engine.searchTranslated(query, highlight)
+		local needle = trim(tostring(query or "")):lower()
+		if needle == "" then
+			return {}
+		end
+		local matches = {}
+		for inst, state in pairs(states) do
+			if inst.Parent ~= nil and type(state.appliedTrans) == "string" and state.appliedTrans ~= "" then
+				local translation = state.appliedTrans
+				if translation:lower():find(needle, 1, true) then
+					local source = type(state.orig) == "string" and state.orig or tostring(state.origCore or "")
+					matches[#matches + 1] = {
+						inst = inst,
+						source = trim(source),
+						translation = translation,
+					}
+				end
+			end
+		end
+		table.sort(matches, function(a, b)
+			if #a.translation == #b.translation then
+				return a.source < b.source
+			end
+			return #a.translation < #b.translation
+		end)
+		if highlight ~= false then
+			local flashed = 0
+			for _, match in ipairs(matches) do
+				if flashed >= 24 then
+					break
+				end
+				if match.inst.Parent ~= nil and isVisibleNow(match.inst) then
+					playFlash(match.inst)
+					flashed = flashed + 1
+				end
+			end
+		end
+		return matches
+	end
+
+	local function findGameSearchBox()
+		local playerGui = localPlayer:FindFirstChild("PlayerGui")
+		if not playerGui then
+			return nil
+		end
+		local best = nil
+		local bestScore = -1
+		for _, descendant in ipairs(playerGui:GetDescendants()) do
+			if descendant:IsA("TextBox")
+				and not (ui.gui and (descendant == ui.gui or descendant:IsDescendantOf(ui.gui)))
+				and isVisibleNow(descendant) then
+				local score = 0
+				local name = tostring(descendant.Name):lower()
+				local placeholder = tostring(descendant.PlaceholderText or ""):lower()
+				if name:find("search", 1, true) or placeholder:find("search", 1, true)
+					or name:find("find", 1, true) or placeholder:find("find", 1, true)
+					or name:find("搜索", 1, true) or placeholder:find("搜索", 1, true)
+					or name:find("查找", 1, true) or placeholder:find("查找", 1, true) then
+					score = score + 10
+				end
+				local parent = descendant.Parent
+				local depth = 0
+				while parent and depth < 8 do
+					local parentName = tostring(parent.Name):lower()
+					if parentName:find("backpack", 1, true) or parentName:find("inventory", 1, true)
+						or parentName:find("item", 1, true) or parentName:find("背包", 1, true)
+						or parentName:find("物品", 1, true) or parentName:find("库存", 1, true) then
+						score = score + 5
+					end
+					parent = parent.Parent
+					depth = depth + 1
+				end
+				if score > bestScore then
+					best = descendant
+					bestScore = score
+				end
+			end
+		end
+		if bestScore <= 0 then
+			return nil
+		end
+		return best
+	end
+
+	-- 反向找原文并填入游戏自带的搜索框；找不到搜索框时高亮匹配项
+	function engine.fillGameSearch(query)
+		local needle = trim(tostring(query or ""))
+		if needle == "" then
+			return false, ""
+		end
+		local matches = engine.searchTranslated(needle, true)
+		local source = ""
+		if #matches > 0 then
+			source = trim(matches[1].source or "")
+		end
+		if source == "" then
+			local lower = needle:lower()
+			for key, translation in pairs(cache) do
+				if type(key) == "string" and type(translation) == "string" and translation:lower():find(lower, 1, true) then
+					source = key
+					break
+				end
+			end
+		end
+		if source == "" then
+			local lower = needle:lower()
+			for key, translation in pairs(poolScope) do
+				if type(key) == "string" and type(translation) == "string" and translation:lower():find(lower, 1, true) then
+					source = key
+					break
+				end
+			end
+		end
+		local box = findGameSearchBox()
+		if not box or source == "" then
+			return false, source
+		end
+		local ok = pcall(function()
+			box.Text = source
+		end)
+		return ok, source
 	end
 
 	return engine
@@ -3233,6 +3604,7 @@ local cfg = {
 	translationFx = true,
 	fxMode = "shimmer",
 	translationFlash = true,
+	completionFx = "snake",
 	adaptive = true,
 	glossaryText = "",
 }
@@ -3293,6 +3665,9 @@ if savedConfig then
 	if type(savedConfig.translationFlash) == "boolean" then
 		cfg.translationFlash = savedConfig.translationFlash
 	end
+	if type(savedConfig.completionFx) == "string" and (savedConfig.completionFx == "snake" or savedConfig.completionFx == "typewriter" or savedConfig.completionFx == "fade" or savedConfig.completionFx == "off") then
+		cfg.completionFx = savedConfig.completionFx
+	end
 	if type(savedConfig.provider) == "string" and (savedConfig.provider == "openai" or savedConfig.provider == "baidu" or savedConfig.provider == "baidu_llm" or savedConfig.provider == "bing") then
 		cfg.provider = savedConfig.provider
 	end
@@ -3348,6 +3723,9 @@ elseif AUTO and AUTO.translationFx == false and cfg.fxMode == "shimmer" then
 	cfg.fxMode = "off"
 end
 cfg.translationFlash = autoBool("translationFlash", cfg.translationFlash)
+if AUTO and type(AUTO.completionFx) == "string" and (AUTO.completionFx == "snake" or AUTO.completionFx == "typewriter" or AUTO.completionFx == "fade" or AUTO.completionFx == "off") then
+	cfg.completionFx = AUTO.completionFx
+end
 cfg.adaptive = autoBool("adaptive", cfg.adaptive)
 cfg.glossaryText = autoString("glossaryText", cfg.glossaryText)
 if AUTO and type(AUTO.providerProfiles) == "table" then
@@ -3387,6 +3765,7 @@ local glossaryInput = nil
 local scopeInput = nil
 local prefetchToggle = nil
 local fxModeDropdown = nil
+local completionFxDropdown = nil
 local adaptiveToggle = nil
 local flashToggle = nil
 local worldGuiToggle = nil
@@ -3402,6 +3781,9 @@ local requestStatsControl = nil
 local perfStatsControl = nil
 local errorControl = nil
 local previewControl = nil
+local searchInput = nil
+local searchResultControl = nil
+local searchQuery = ""
 local applyingToggle = false
 local lastStatusText = ""
 local lastCacheStatsText = ""
@@ -3409,6 +3791,7 @@ local lastRequestStatsText = ""
 local lastPerfStatsText = ""
 local lastErrorText = ""
 local lastPreviewText = ""
+local lastSearchResultText = ""
 local lastErrorNotifyAt = 0
 local shutdown
 
@@ -3449,6 +3832,21 @@ local function setPreview(message)
 		if previewControl then
 			pcall(function()
 				previewControl:Set(message)
+			end)
+		end
+	end
+end
+
+local function setSearchResult(message)
+	message = tostring(message or ""):gsub("[\r\n]+", " | ")
+	if #message > 200 then
+		message = message:sub(1, 197) .. "..."
+	end
+	if message ~= lastSearchResultText then
+		lastSearchResultText = message
+		if searchResultControl then
+			pcall(function()
+				searchResultControl:Set(message)
 			end)
 		end
 	end
@@ -3541,6 +3939,28 @@ local function fxModeLabel(mode)
 	return "扫光"
 end
 
+local function completionFxFromLabel(label)
+	if label == "打字机" then
+		return "typewriter"
+	elseif label == "淡入" then
+		return "fade"
+	elseif label == "关闭" then
+		return "off"
+	end
+	return "snake"
+end
+
+local function completionFxLabel(mode)
+	if mode == "typewriter" then
+		return "打字机"
+	elseif mode == "fade" then
+		return "淡入"
+	elseif mode == "off" then
+		return "关闭"
+	end
+	return "贪吃蛇"
+end
+
 local function syncConfigFromControls()
 	cfg.apiKey = readControlString(apiKeyInput, cfg.apiKey)
 	cfg.provider = providerFromLabel(readControlString(providerDropdown, providerLabel(cfg.provider)))
@@ -3555,6 +3975,7 @@ local function syncConfigFromControls()
 	cfg.fxMode = fxModeFromLabel(readControlString(fxModeDropdown, fxModeLabel(cfg.fxMode)))
 	cfg.translationFx = cfg.fxMode ~= "off"
 	cfg.translationFlash = readControlBool(flashToggle, cfg.translationFlash)
+	cfg.completionFx = completionFxFromLabel(readControlString(completionFxDropdown, completionFxLabel(cfg.completionFx)))
 	cfg.adaptive = readControlBool(adaptiveToggle, cfg.adaptive)
 	cfg.includeOtherScripts = readControlBool(otherScriptsToggle, cfg.includeOtherScripts)
 	cfg.includeCoreGui = readControlBool(coreGuiToggle, cfg.includeCoreGui)
@@ -3620,6 +4041,7 @@ local function saveConfig()
 		translationFx = cfg.translationFx ~= false,
 		fxMode = cfg.fxMode,
 		translationFlash = cfg.translationFlash ~= false,
+		completionFx = cfg.completionFx,
 		adaptive = cfg.adaptive ~= false,
 		providerProfiles = copyProviderProfiles(cfg.providerProfiles),
 		activeProfile = cfg.activeProfile,
@@ -3707,6 +4129,7 @@ local function buildConfig()
 		fxMode = fxMode,
 		translationFx = fxMode ~= "off",
 		translationFlash = cfg.translationFlash ~= false,
+		completionFx = cfg.completionFx,
 		adaptive = cfg.adaptive ~= false,
 	}
 end
@@ -3766,6 +4189,98 @@ local function stopFromUI()
 	end
 	applyingToggle = false
 	setStatus("未启动")
+end
+
+local function setWidgetVisible(control, visible)
+	if not control then
+		return
+	end
+	local frame = control.InputFrame or control.ToggleFrame or control.DropdownFrame
+	if frame then
+		if type(frame.Visible) == "function" then
+			pcall(function()
+				frame:Visible(visible)
+			end)
+		end
+		local elements = frame.UIElements
+		if type(elements) == "table" then
+			for _, key in ipairs({ "Main", "Container" }) do
+				local node = elements[key]
+				if node ~= nil then
+					pcall(function()
+						node.Visible = visible
+					end)
+				end
+			end
+		end
+		if frame.Frame ~= nil then
+			pcall(function()
+				frame.Frame.Visible = visible
+			end)
+		end
+	end
+	if type(control.Visible) == "function" then
+		pcall(function()
+			control:Visible(visible)
+		end)
+	end
+	local elements = control.UIElements
+	if type(elements) == "table" then
+		for _, key in ipairs({ "Main", "Container" }) do
+			local node = elements[key]
+			if node ~= nil then
+				pcall(function()
+					node.Visible = visible
+				end)
+			end
+		end
+	end
+end
+
+local function knownProviderEndpoint(endpoint)
+	local value = trim(endpoint)
+	return value == ""
+		or value == providerDefaults("openai")
+		or value == providerDefaults("baidu")
+		or value == providerDefaults("baidu_llm")
+		or value == providerDefaults("bing")
+end
+
+local function applyProviderFields()
+	local provider = cfg.provider
+	if provider ~= "baidu" and provider ~= "baidu_llm" and provider ~= "bing" then
+		provider = "openai"
+	end
+	setWidgetVisible(baiduAppIdInput, provider == "baidu" or provider == "baidu_llm")
+	setWidgetVisible(apiKeyInput, provider ~= "bing")
+	setWidgetVisible(endpointInput, provider == "openai")
+	setWidgetVisible(modelInput, provider == "openai")
+end
+
+local function applyProviderDefaults(provider)
+	if provider == "bing" then
+		cfg.endpoint = providerDefaults("bing")
+		cfg.model = ""
+	elseif provider == "baidu" or provider == "baidu_llm" then
+		cfg.endpoint = providerDefaults(provider)
+	elseif provider == "openai" then
+		if knownProviderEndpoint(cfg.endpoint) then
+			cfg.endpoint = providerDefaults("openai")
+		end
+		if trim(cfg.model) == "" then
+			cfg.model = "deepseek-chat"
+		end
+	end
+	if endpointInput then
+		pcall(function()
+			endpointInput:Set(cfg.endpoint)
+		end)
+	end
+	if modelInput then
+		pcall(function()
+			modelInput:Set(cfg.model)
+		end)
+	end
 end
 
 local TranslateTab = Window:Tab({
@@ -3867,6 +4382,17 @@ flashToggle = TranslateTab:Toggle({
 	Value = cfg.translationFlash ~= false,
 	Callback = function(v)
 		cfg.translationFlash = v == true
+	end,
+})
+
+completionFxDropdown = TranslateTab:Dropdown({
+	Title = "完成动效",
+	Desc = "译文写回时的替换动画",
+	Values = { "贪吃蛇", "打字机", "淡入", "关闭" },
+	Value = completionFxLabel(cfg.completionFx),
+	Multi = false,
+	Callback = function(v)
+		cfg.completionFx = completionFxFromLabel(tostring(v or "贪吃蛇"))
 	end,
 })
 
@@ -4015,11 +4541,11 @@ ApiTab:Button({
 	end,
 })
 
-ApiTab:Section({ Title = "接口" })
+ApiTab:Section({ Title = "服务商" })
 
 providerDropdown = ApiTab:Dropdown({
-	Title = "服务类型",
-	Desc = "OpenAI 兼容、百度翻译或必应免费翻译",
+	Title = "服务商",
+	Desc = "选择后自动填入地址，并隐藏无关字段",
 	Values = { "OpenAI 兼容", "百度通用翻译", "百度大模型翻译", "必应免费翻译" },
 	Value = providerLabel(cfg.provider),
 	Multi = false,
@@ -4029,25 +4555,8 @@ providerDropdown = ApiTab:Dropdown({
 		if applyingProfile then
 			return
 		end
-		local known = {
-			[providerDefaults("openai")] = true,
-			[providerDefaults("baidu")] = true,
-			[providerDefaults("baidu_llm")] = true,
-			[providerDefaults("bing")] = true,
-		}
-		local current = trim(cfg.endpoint)
-		local useDefaultEndpoint = (current == "" or known[current] ~= nil)
-		if provider == "bing" and not current:find("translatetext", 1, true) then
-			useDefaultEndpoint = true
-		end
-		if useDefaultEndpoint then
-			cfg.endpoint = providerDefaults(provider)
-			if endpointInput then
-				pcall(function()
-					endpointInput:Set(cfg.endpoint)
-				end)
-			end
-		end
+		applyProviderDefaults(provider)
+		applyProviderFields()
 	end,
 })
 
@@ -4119,6 +4628,7 @@ ApiTab:Button({
 				modelInput:Set(cfg.model)
 			end)
 		end
+		applyProviderFields()
 		notify("已填入预设", "接口 127.0.0.1:8088，模型 Hy-MT3-1.8B", "check", 3)
 	end,
 })
@@ -4147,6 +4657,7 @@ ApiTab:Button({
 				modelInput:Set("")
 			end)
 		end
+		applyProviderFields()
 	end,
 })
 
@@ -4267,6 +4778,8 @@ end
 
 refreshProviderProfiles = function(preferred)
 	local names = collectProviderProfiles()
+	local wasApplying = applyingProfile
+	applyingProfile = true
 	if profileDropdown then
 		pcall(function()
 			profileDropdown:Refresh(names)
@@ -4293,6 +4806,7 @@ refreshProviderProfiles = function(preferred)
 			profileNameInput:Set(selectedProfile)
 		end)
 	end
+	applyingProfile = wasApplying
 end
 
 applyProviderProfile = function(name)
@@ -4345,6 +4859,7 @@ applyProviderProfile = function(name)
 		end)
 	end
 	applyingProfile = false
+	applyProviderFields()
 	saveConfig()
 	setStatus("已切换：" .. name)
 	if currentEngine then
@@ -4394,7 +4909,94 @@ deleteProviderProfile = function(explicitName)
 	setStatus("已删除方案：" .. name)
 end
 
+applyProviderFields()
 refreshProviderProfiles()
+
+local function runTranslatedSearch(highlight)
+	local query = trim(searchQuery)
+	if query == "" then
+		setSearchResult("先输入译名")
+		return
+	end
+	if not currentEngine or type(currentEngine.searchTranslated) ~= "function" then
+		setSearchResult("先启动翻译")
+		return
+	end
+	local matches = currentEngine.searchTranslated(query, highlight ~= false)
+	if #matches == 0 then
+		setSearchResult("未找到匹配：" .. query)
+		return
+	end
+	local first = matches[1]
+	local source = trim(tostring(first.source or ""))
+	local translation = tostring(first.translation or "")
+	setSearchResult(("%d 个匹配｜%s → %s"):format(#matches, source:sub(1, 18), translation:sub(1, 18)))
+end
+
+local function fillGameSearchFromQuery()
+	local query = trim(searchQuery)
+	if query == "" then
+		setSearchResult("先输入译名")
+		return
+	end
+	if not currentEngine or type(currentEngine.fillGameSearch) ~= "function" then
+		setSearchResult("先启动翻译")
+		return
+	end
+	local ok, source = currentEngine.fillGameSearch(query)
+	if ok then
+		setSearchResult("已填入搜索框：" .. trim(tostring(source or "")):sub(1, 28))
+	elseif trim(tostring(source or "")) ~= "" then
+		setSearchResult("未找到游戏搜索框，已高亮匹配")
+	else
+		setSearchResult("未找到匹配或游戏搜索框")
+	end
+end
+
+local SearchTab = Window:Tab({
+	Title = "搜索",
+	Icon = "search",
+})
+SearchTab:Section({ Title = "背包物品" })
+
+searchInput = SearchTab:Input({
+	Title = "搜索译名",
+	Desc = "输入翻译后的物品名，匹配已翻译的界面文字",
+	Placeholder = "例如 黄金剑",
+	Value = searchQuery,
+	Type = "Text",
+	Callback = function(v)
+		searchQuery = tostring(v or "")
+	end,
+})
+
+searchResultControl = SearchTab:Input({
+	Title = "匹配结果",
+	Placeholder = "—",
+	Value = "—",
+	Type = "Text",
+	Callback = function() end,
+})
+
+SearchTab:Button({
+	Title = "高亮匹配物品",
+	Icon = "search",
+	Justify = "Center",
+	Color = Colors.Neutral,
+	Callback = function()
+		runTranslatedSearch(true)
+	end,
+})
+
+SearchTab:Button({
+	Title = "填入游戏搜索框",
+	Icon = "mouse-pointer-click",
+	Justify = "Center",
+	Color = Colors.Neutral,
+	Callback = function()
+		fillGameSearchFromQuery()
+	end,
+})
 
 local InfoTab = Window:Tab({
 	Title = "说明",
@@ -4420,13 +5022,19 @@ InfoTab:Paragraph({
 })
 InfoTab:Paragraph({
 	Title = "接口",
-	Desc = "支持 OpenAI 兼容、百度通用翻译、百度大模型翻译、必应免费翻译。\n本地 Hy-MT3 需先启动 /root/llama-cpp/start-hy-mt3.sh；必应免费翻译免 Key，服务商方案可保存多组配置。",
+	Desc = "支持 OpenAI 兼容、百度通用翻译、百度大模型翻译、必应免费翻译。\n切换服务商会自动填入地址并隐藏不需要的字段；本地 Hy-MT3 需先启动 /root/llama-cpp/start-hy-mt3.sh；服务商方案可保存多组配置。",
 	Image = "info",
 	TextSize = 14,
 })
 InfoTab:Paragraph({
 	Title = "动效",
-	Desc = "等待译文时可切换“扫光”或“液态玻璃”两种覆盖效果；新译文和缓存命中的译文写入后都会播放一次白闪。",
+	Desc = "加载动效可选“扫光 / 液态玻璃 / 关闭”；完成动效可选“贪吃蛇 / 打字机 / 淡入 / 关闭”；完成白闪独立开关。新译文和缓存命中都会触发。",
+	Image = "info",
+	TextSize = 14,
+})
+InfoTab:Paragraph({
+	Title = "搜索",
+	Desc = "“搜索”页输入翻译后的物品名，可高亮当前已翻译的界面文字；游戏自带背包搜索框时，可把对应原文填入搜索框触发游戏搜索。",
 	Image = "info",
 	TextSize = 14,
 })
@@ -4478,6 +5086,41 @@ local control = {
 	end,
 	deleteProfile = function(name)
 		return deleteProviderProfile(name)
+	end,
+	fieldsVisible = function()
+		local function isVisible(control)
+			if not control then
+				return false
+			end
+			local frame = control.InputFrame or control.ToggleFrame or control.DropdownFrame
+			local elements = frame and frame.UIElements
+			local main = elements and (elements.Main or elements.Container)
+			if main ~= nil then
+				return main.Visible ~= false
+			end
+			return true
+		end
+		return {
+			baiduAppId = isVisible(baiduAppIdInput),
+			apiKey = isVisible(apiKeyInput),
+			endpoint = isVisible(endpointInput),
+			model = isVisible(modelInput),
+		}
+	end,
+	setProvider = function(provider)
+		provider = tostring(provider or "openai")
+		if provider ~= "baidu" and provider ~= "baidu_llm" and provider ~= "bing" then
+			provider = "openai"
+		end
+		cfg.provider = provider
+		if providerDropdown then
+			pcall(function()
+				providerDropdown:Select(providerLabel(provider))
+			end)
+		end
+		applyProviderDefaults(provider)
+		applyProviderFields()
+		return provider
 	end,
 	configFile = CONFIG_FILE,
 	destroy = function()
